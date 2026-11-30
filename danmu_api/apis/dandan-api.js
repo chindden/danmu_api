@@ -2,20 +2,21 @@ import { globals } from '../configs/globals.js';
 import { getPageTitle, jsonResponse, httpGet, sourceLogContext, runWithHttpCache, httpCacheContext } from '../utils/http-util.js';
 import { log } from '../utils/log-util.js'
 import { simplized } from '../utils/zh-util.js';
+import { platformKey, platformTitleKey } from '../utils/platform-util.js';
 import { setRedisKey, updateRedisCaches } from "../utils/redis-util.js";
 import { setLocalRedisKey, updateLocalRedisCaches } from "../utils/local-redis-util.js";
 import {
     setCommentCache, addAnime, findAnimeIdByCommentId, findTitleById, findUrlById, getCommentCache, getPreferAnimeId,
-    getSearchCache, removeEarliestAnime, resolveAnimeById, resolveAnimeByIdFromDetailStore, setPreferByAnimeId, setPreferForTitle, setSearchCache, storeAnimeIdsToMap, writeCacheToFile,
+    getSearchCache, getExactMatchCache, matchSearchCacheKey, setMatchSearchCache, removeRelatedSearchCaches, relatedAnimeDetails, removeEarliestAnime, resolveAnimeById, resolveAnimeByIdFromDetailStore, setPreferByAnimeId, setPreferForTitle, setSearchCache, storeAnimeIdsToMap, writeCacheToFile,
     updateLocalCaches, setLastSearch, getLastSearch, findAnimeTitleById, findIndexById, hasSeasonSpecificPreference, hasLegacySeasonPreference, getAddAnimeError, mergeAddAnimeError
 } from "../utils/cache-util.js";
-import { resolveFavoriteForSearchKeyword } from "../utils/favorite-util.js";
+import { resolveFavoriteForSearchKeyword, resolveFileFavorite, fileFavoriteKey } from "../utils/favorite-util.js";
 import { formatDanmuResponse, convertToDanmakuJson } from "../utils/danmu-util.js";
 import { resolveOffsetRule, applyOffset, stripLinkOffset, offsetDuration } from "../utils/offset-util.js";
 import { filterMappingQualifierCandidates, filterMappingTargetCandidates, resolveAutoMatchMapping } from "../utils/auto-match-mapping-util.js";
 import { ensureRemoteAutoMatchMapping, getEffectiveAutoMatchMappingRules } from "../utils/auto-match-mapping-url-util.js";
 import { 
-  extractEpisodeTitle, convertChineseNumber, parseFileName, createDynamicPlatformOrder, normalizeTitleForMatch,
+  extractEpisodeTitle, stripEpisodePlatform, convertChineseNumber, parseFileName, createDynamicPlatformOrder, normalizeTitleForMatch,
   extractYear, titleMatches, extractAnimeInfo, extractEpisodeNumberFromTitle, extractSeasonNumberFromAnimeTitle, extractAnimeTitle
 } from "../utils/common-util.js";
 import { getTMDBChineseTitle, getTmdbSeasonBoundaries } from "../utils/tmdb-util.js";
@@ -259,7 +260,7 @@ export function resolveEpisodeCount(declaredCount, availableCount) {
 
 // 按集标题过滤剧集
 export function filterEpisodesByTitle(episodes) {
-  return episodes.filter(episode => !globals.episodeTitleFilter.test(episode.episodeTitle));
+  return episodes.filter(episode => !globals.episodeTitleFilter.test(episode.episodeTitle ?? episode.title));
 }
 
 // 按集标题过滤剧集，并把过滤后的可用集数写回该动漫
@@ -514,23 +515,91 @@ async function executeSourceHandlers(resultData, queryTitle, targetAnimesList, r
 }
 
 // Extracted function for GET /api/v2/search/anime
-export async function searchAnime(url, preferAnimeId = null, preferSource = null, detailStore = null, targetPlatform = null, forceRefresh = false) {
+export async function searchAnime(url, preferAnimeId = null, preferSource = null, detailStore = null, targetPlatform = null, forceRefresh = false, preference = resolveTitlePreference(url.searchParams.get('keyword'), undefined, Number(url.searchParams.get('season'))), matchCacheFallback = null) {
   // 单次搜索请求内启用 HTTP 响应复用缓存: 作为各源通用的请求级复用安全网, 借助 AsyncLocalStorage 做请求级隔离
   if (httpCacheContext.getStore()) {
-    return searchAnimeBody(url, preferAnimeId, preferSource, detailStore, targetPlatform, forceRefresh);
+    return searchAnimeBody(url, preferAnimeId, preferSource, detailStore, targetPlatform, forceRefresh, preference, matchCacheFallback);
   }
-  return runWithHttpCache(() => searchAnimeBody(url, preferAnimeId, preferSource, detailStore, targetPlatform, forceRefresh));
+  return runWithHttpCache(() => searchAnimeBody(url, preferAnimeId, preferSource, detailStore, targetPlatform, forceRefresh, preference, matchCacheFallback));
 }
 
 // 从详情缓存里解析动漫的详情数据
 function resolveAnimeDetailForSearch(anime, requestAnimeDetailsMap) {
-  return resolveAnimeByIdFromDetailStore(anime?.bangumiId, requestAnimeDetailsMap, anime?.source) ||
-    resolveAnimeByIdFromDetailStore(anime?.animeId, requestAnimeDetailsMap, anime?.source) ||
-    resolveAnimeById(anime?.bangumiId, requestAnimeDetailsMap, anime?.source) ||
-    resolveAnimeById(anime?.animeId, requestAnimeDetailsMap, anime?.source);
+  return resolveCandidateDetail(anime, requestAnimeDetailsMap) || resolveCandidateDetail(anime, requestAnimeDetailsMap, resolveAnimeById);
 }
 
-async function searchAnimeBody(url, preferAnimeId = null, preferSource = null, detailStore = null, targetPlatform = null, forceRefresh = false) {
+function platformTitleKeys(title) {
+  const key = platformTitleKey(title);
+  const base = key.replace(/\s*(?:第[\d零一二三四五六七八九十百两]+[季期部]|(?<![a-z])(?:season|s|part)\s*\d+)$/i, '');
+  return base && base !== key ? [key, base] : [key];
+}
+
+function displayTitleNames(title) {
+  if (!title) return [];
+  const clean = title.replace(/【[^】]*】\s*from\s+[^【】]+$/i, '').trim();
+  return clean === title ? [title] : [clean, clean.replace(/\s*[（(]\s*(?:(?:19|20)\d{2}|N\/A)?\s*[)）]$/i, '')];
+}
+
+function bareTitleSeason(key) {
+  const suffix = key.match(/\s*\d+$/);
+  if (!suffix || suffix.index === 0) return null;
+  const season = extractSeasonNumberFromAnimeTitle(key).season;
+  return season === Number(suffix[0]) ? { base: key.slice(0, suffix.index), season } : null;
+}
+
+export function resolveTitlePreference(title, mappedTitle, season, { episodeList = false } = {}) {
+  const rules = globals.titlePlatformMap;
+  if (!rules?.size || !title) return null;
+  const titleKeys = platformTitleKeys(title);
+  const ruleKey = titleKeys.find(key => rules.has(key));
+  const bareRequest = !ruleKey && episodeList ? bareTitleSeason(titleKeys[0]) : null;
+  const platform = rules.get(ruleKey ?? bareRequest?.base);
+  // 请求剧名命中按剧优选规则时登记来源与结果；同名剧在匹配各轮反复求值由 sum 归并
+  recordConfigEffect('TITLE_PLATFORM_MAP', {
+    label: platform ? '按剧优选命中' : '按剧优选未命中',
+    hit: Boolean(platform),
+    sum: true,
+    before: { title, matchedKey: ruleKey ?? bareRequest?.base ?? '' },
+    after: { platform: platform || '' },
+  });
+  if (!platform) return null;
+  const target = mappedTitle === undefined ? globals.resolveTitleMapping(title) : mappedTitle;
+  const keys = new Set(target ? [...titleKeys, ...platformTitleKeys(target)] : titleKeys);
+  if (bareRequest) keys.add(bareRequest.base);
+  const requestedSeason = season || bareRequest?.season || (titleKeys.length > 1 ? extractSeasonNumberFromAnimeTitle(title).season : null);
+  const matches = (anime, anySeason) => {
+    if (bareRequest && (isMovieMatchCandidate(anime) || (!anySeason && resolveCandidateSeason(anime) !== requestedSeason))) return false;
+    return [...displayTitleNames(anime.animeTitle), ...(anime.aliases || [])].some(name => {
+      const [key, base] = platformTitleKeys(name);
+      if (keys.has(key)) return true;
+      if (keys.has(base)) return !requestedSeason || anySeason || extractSeasonNumberFromAnimeTitle(key).season === requestedSeason;
+      if ((!episodeList && !requestedSeason) || (episodeList && isMovieMatchCandidate(anime))) return false;
+      const candidate = bareTitleSeason(key);
+      return candidate && keys.has(candidate.base) && (!requestedSeason || anySeason || candidate.season === requestedSeason);
+    });
+  };
+  return { platform, matches: anime => matches(anime, false), matchesSeries: anime => matches(anime, true) };
+}
+
+function orderByScore(items, scoreOf) {
+  const scored = items.map(item => ({ item, score: scoreOf(item) }));
+  if (scored.every(entry => entry.score === scored[0].score)) return items;
+  return scored.sort((left, right) => right.score - left.score).map(entry => entry.item);
+}
+
+function orderSearchResults(animes, preference, getEpisodePlatforms, platform = preference?.platform) {
+  if (!preference || animes.length < 2) return animes;
+  return orderByScore(animes, anime => {
+    if (!preference.matches(anime)) return 0;
+    const tags = new Set(getEpisodePlatforms(anime));
+    if (!tags.size) return scoreAnimePlatform(anime, platform);
+    let best = 0;
+    for (const tag of tags) best = Math.max(best, scoreAnimePlatform(anime, platform, tag));
+    return best;
+  });
+}
+
+async function searchAnimeBody(url, preferAnimeId, preferSource, detailStore, targetPlatform, forceRefresh, preference, matchCacheFallback) {
   let queryTitle = url.searchParams.get("keyword");
 
   // 搜索·缓存查询 阶段开始：本阶段内的配置读取与查询预处理统一归属到此，便于排错定位
@@ -576,6 +645,58 @@ async function searchAnimeBody(url, preferAnimeId = null, preferSource = null, d
 
   const requestAnimeDetailsMap = detailStore instanceof Map ? detailStore : new Map();
   const cacheKey = querySeason !== null ? `${queryTitle}_S${querySeason}` : queryTitle;
+  const scopedCacheKey = season => matchCacheFallback?.year
+    ? matchSearchCacheKey(queryTitle, matchCacheFallback.year, season) : null;
+  const readExactCache = (key, details) => getExactMatchCache(key, details, matchCacheFallback?.year, querySeason);
+  const readCache = key => getSearchCache(key, requestAnimeDetailsMap, matchCacheFallback?.year);
+  const storeSearchResults = (season, results) => {
+    if (matchCacheFallback?.deferCacheWrite) return;
+    const key = season !== null ? `${queryTitle}_S${season}` : queryTitle;
+    setSearchCache(key, results, requestAnimeDetailsMap);
+    const scopedKey = scopedCacheKey(season);
+    if (scopedKey) {
+      const aliases = [...new Set([...(matchCacheFallback.titles || []), fileFavoriteKey(queryTitle, matchCacheFallback.year)])];
+      const cached = globals.searchCache.get(key);
+      cached.matchRequestYear = matchCacheFallback.year;
+      cached.searchCacheTitle = queryTitle;
+      cached.searchCacheAliases = aliases;
+      setMatchSearchCache(queryTitle, matchCacheFallback.year, season, results, requestAnimeDetailsMap, aliases);
+    }
+  };
+  const cachedEpisodeSatisfied = (results, details, key) => {
+    const year = matchCacheFallback?.year;
+    if (matchCacheFallback?.allowAi && globals.aiValid && globals.aiMatchPrompt
+        && checkEpisodeSatisfied(results, querySeason, queryEpisode, details, targetPlatform)) return true;
+    if (!year) return checkEpisodeSatisfied(results, querySeason, queryEpisode, details, targetPlatform);
+    const sameYear = results.filter(anime => matchYear(anime, year));
+    if (matchCacheFallback.offsets?.[String(querySeason)] !== undefined) {
+      for (const anime of sameYear) {
+        const data = getBangumiDataForMatch(anime, details);
+        const episodes = filterEpisodesByTitle(data?.bangumi?.episodes || []);
+        for (const platform of [...new Set([targetPlatform, null])]) {
+          const options = { preferredPlatform: platform, sourceFallback: preference ? animePlatform(anime) : null, ordinalOnly: Boolean(preference) };
+          const filtered = filterSameEpisodeTitle(episodes, options);
+          const target = computeTargetEpisode(matchCacheFallback.offsets, querySeason, queryEpisode, filtered, queryEpisode);
+          if (findEpisodeByNumber(filtered, queryEpisode, target, platform, options)) return true;
+        }
+      }
+    }
+    if (sameYear.length && checkEpisodeSatisfied(sameYear, querySeason, queryEpisode, details, targetPlatform)) return true;
+    const cachedYear = globals.searchCache.get(key)?.matchRequestYear;
+    if (cachedYear && cachedYear !== year) return false;
+    if (!(querySeason > 1 && queryEpisode > 0) || matchCacheFallback.hasOffset) return false;
+    const queryKey = normalizeTitleForMatch(stripMatchReleaseYear(queryTitle, year)).toLowerCase();
+    return results.some(anime => {
+      const candidateYear = extractYear(anime.animeTitle);
+      if (!(candidateYear > year) || isMovieMatchCandidate(anime)
+          || COMPATIBILITY_EXCLUDED_SERIES_PATTERN.test(`${anime.type || ''} ${anime.typeDescription || ''}`)
+          || !matchesYearCompatibilityTitle(anime, queryKey, querySeason, candidateYear)) return false;
+      const data = getBangumiDataForMatch(anime, details);
+      const episodes = filterEpisodesByTitle(data?.bangumi?.episodes || []).filter(candidate =>
+        matchesCompatibilityEpisodeSeason(candidate.episodeTitle ?? candidate.title ?? '', querySeason));
+      return resolveCompatibilityTargetEpisodes(episodes, queryEpisode).length > 0;
+    });
+  };
   recordConfigEffect('SEARCH_CACHE_MINUTES', {
     label: '搜索缓存键与有效期', kind: 'stats',
     context: {
@@ -586,10 +707,71 @@ async function searchAnimeBody(url, preferAnimeId = null, preferSource = null, d
     },
   });
   const resolveSearchAnimeDetail = anime => resolveAnimeDetailForSearch(anime, requestAnimeDetailsMap);
+  const ordered = animes => orderSearchResults(animes, preference, anime => {
+    const links = resolveSearchAnimeDetail(anime)?.links || [];
+    const relevant = queryEpisode === null ? links : (groupEpisodeAlternatives(links).find(group => group.number === queryEpisode)?.indices || []).map(index => links[index]);
+    return relevant.map(link => extractEpisodeTitle(link.title || ''));
+  }, targetPlatform || preference?.platform);
+
+  const legacyCacheResponse = (key, cached, details) => {
+    for (const [id, value] of details) requestAnimeDetailsMap.set(id, value);
+    matchCacheFallback.favorite = cached.favorite;
+    const results = ordered(withAvailableEpisodeCount(cached.results, resolveSearchAnimeDetail));
+    traceStep('搜索·缓存查询', cacheStartedAt, {
+      status: 'hit', reason: '文件名清理前的同季精确缓存命中',
+      inputs: { q: queryTitle, cacheKey: key },
+      outputs: { hit: true, cachedCount: results.length, count: results.length }
+    });
+    return jsonResponse({ errorCode: 0, success: true, errorMessage: '', animes: results });
+  };
+  if (!forceRefresh) {
+    const versioned = matchCacheFallback?.year
+      ? resolveFileFavorite(queryTitle, matchCacheFallback.year, querySeason, matchCacheFallback.titles) : null;
+    if (versioned?.entry.fileIdentity) {
+      const details = new Map();
+      const cached = readExactCache(versioned.keyword, details);
+      if (cached) return legacyCacheResponse(versioned.keyword, cached, details);
+    }
+    for (const legacyTitle of matchCacheFallback?.titles || []) {
+      const details = new Map();
+      const key = `${legacyTitle}_S${querySeason}`;
+      const seasonal = readExactCache(key, details);
+      const genericDetails = new Map();
+      const generic = readExactCache(legacyTitle, genericDetails);
+      const scopedDetails = new Map();
+      const scoped = legacyTitle === queryTitle && scopedCacheKey(querySeason)
+        ? readExactCache(scopedCacheKey(querySeason), scopedDetails) : null;
+      const cached = seasonal?.favorite ? seasonal : generic?.favorite ? generic : scoped || seasonal || generic;
+      if (!cached) continue;
+      if (cached === generic || cached === scoped) {
+        details.clear();
+        for (const [id, value] of cached === scoped ? scopedDetails : genericDetails) details.set(id, value);
+      }
+      const resolvedKey = cached === scoped ? scopedCacheKey(querySeason) : cached === generic ? legacyTitle : key;
+      const satisfiedBy = results => legacyTitle === queryTitle
+        ? cachedEpisodeSatisfied(results, details, resolvedKey)
+        : checkEpisodeSatisfied(results, querySeason, queryEpisode, details, targetPlatform);
+      let combined = cached.results;
+      let satisfied = satisfiedBy(combined);
+      if (!cached.favorite) {
+        for (let nextSeason = querySeason + 1; !satisfied; nextSeason++) {
+          const next = (legacyTitle === queryTitle && scopedCacheKey(nextSeason)
+            ? readExactCache(scopedCacheKey(nextSeason), details) : null)
+            || readExactCache(`${legacyTitle}_S${nextSeason}`, details);
+          if (!next?.results.length) break;
+          combined = [...combined, ...next.results];
+          satisfied = satisfiedBy(combined);
+        }
+      }
+      if (cached.favorite || satisfied) {
+        return legacyCacheResponse(resolvedKey, { ...cached, results: combined }, details);
+      }
+    }
+  }
 
   // 收藏缓存命中后必须直接返回，不能因目标集数判断继续请求外部源。
-  if (!forceRefresh && resolveFavoriteForSearchKeyword(cacheKey)) {
-    const favoriteResults = withAvailableEpisodeCount(getSearchCache(cacheKey, requestAnimeDetailsMap) || [], resolveSearchAnimeDetail);
+  if (!forceRefresh && resolveFavoriteForSearchKeyword(cacheKey, matchCacheFallback?.year)) {
+    const favoriteResults = withAvailableEpisodeCount(readCache(cacheKey) || [], resolveSearchAnimeDetail);
     traceStep('搜索·缓存查询', cacheStartedAt, {
       status: 'hit', reason: '收藏缓存命中',
       inputs: { q: queryTitle, animeId: preferAnimeId ?? undefined, cacheKey },
@@ -599,24 +781,28 @@ async function searchAnimeBody(url, preferAnimeId = null, preferSource = null, d
       errorCode: 0,
       success: true,
       errorMessage: "",
-      animes: favoriteResults,
+      animes: ordered(favoriteResults),
     });
   }
 
   // 检查普通搜索缓存；刷新收藏时显式跳过所有缓存。
-  let cachedResults = forceRefresh ? null : getSearchCache(cacheKey, requestAnimeDetailsMap);
+  const scoped = !forceRefresh && scopedCacheKey(querySeason)
+    ? readExactCache(scopedCacheKey(querySeason), requestAnimeDetailsMap) : null;
+  let cachedResults = forceRefresh ? null : scoped?.results ?? readCache(cacheKey);
+  let cachedKey = scoped ? scopedCacheKey(querySeason) : cacheKey;
 
   // 如果带季度的特定缓存未命中，尝试获取不带季度的通用搜索缓存
-  if (cachedResults === null && querySeason !== null) {
-    const genericCachedResults = getSearchCache(queryTitle, requestAnimeDetailsMap);
+  if (!forceRefresh && cachedResults === null && querySeason !== null) {
+    const genericCachedResults = readCache(queryTitle);
     if (genericCachedResults !== null) {
       log("info", `[system] [searchAnime] Cache miss for ${cacheKey}, fallback to generic cache for ${queryTitle}`);
       cachedResults = genericCachedResults;
+      cachedKey = queryTitle;
     }
   }
 
   if (cachedResults !== null) {
-    let satisfied = checkEpisodeSatisfied(cachedResults, querySeason, queryEpisode, requestAnimeDetailsMap, targetPlatform);
+    let satisfied = cachedEpisodeSatisfied(cachedResults, requestAnimeDetailsMap, cachedKey);
     if (satisfied) {
       const cachedAvailable = withAvailableEpisodeCount(cachedResults, resolveSearchAnimeDetail);
       traceStep('搜索·缓存查询', cacheStartedAt, {
@@ -628,7 +814,7 @@ async function searchAnimeBody(url, preferAnimeId = null, preferSource = null, d
         errorCode: 0,
         success: true,
         errorMessage: "",
-        animes: cachedAvailable,
+        animes: ordered(withAvailableEpisodeCount(cachedResults, resolveSearchAnimeDetail)),
       });
     } else {
       // 当前季度缓存未能满足目标集数，尝试顺延加载后续季度的缓存拼接
@@ -638,10 +824,11 @@ async function searchAnimeBody(url, preferAnimeId = null, preferSource = null, d
       
       while (!satisfied && !cacheMissed) {
         const nextCacheKey = `${queryTitle}_S${currentS}`;
-        const nextCache = getSearchCache(nextCacheKey, requestAnimeDetailsMap);
+        const nextScoped = scopedCacheKey(currentS) ? readExactCache(scopedCacheKey(currentS), requestAnimeDetailsMap) : null;
+        const nextCache = nextScoped?.results ?? readCache(nextCacheKey);
         if (nextCache !== null && nextCache.length > 0) {
           combinedCachedResults.push(...nextCache);
-          satisfied = checkEpisodeSatisfied(combinedCachedResults, querySeason, queryEpisode, requestAnimeDetailsMap, targetPlatform);
+          satisfied = cachedEpisodeSatisfied(combinedCachedResults, requestAnimeDetailsMap, cachedKey);
           currentS++;
         } else {
           cacheMissed = true; 
@@ -659,13 +846,14 @@ async function searchAnimeBody(url, preferAnimeId = null, preferSource = null, d
           errorCode: 0,
           success: true,
           errorMessage: "",
-          animes: withAvailableEpisodeCount(combinedCachedResults, resolveSearchAnimeDetail),
+          animes: ordered(withAvailableEpisodeCount(combinedCachedResults, resolveSearchAnimeDetail)),
         });
       }
       log("info", `[system] [LogVar-API] Episode ${queryEpisode} not satisfied in cache. Proceeding to network search.`);
     }
   }
 
+  if (matchCacheFallback) requestAnimeDetailsMap.clear();
   traceStep('搜索·缓存查询', cacheStartedAt, { status: 'miss', reason: '缓存未命中，进入逐源检索', inputs: { q: queryTitle, animeId: preferAnimeId ?? undefined }, outputs: { hit: false, count: 0 } });
 
   const curAnimes = [];
@@ -960,7 +1148,7 @@ async function searchAnimeBody(url, preferAnimeId = null, preferSource = null, d
 
     // 缓存首季/默认请求结果，剥离附加链接
     if (curAnimes.length > 0) {
-      setSearchCache(cacheKey, curAnimes.map(({ links, ...pureAnime }) => pureAnime), requestAnimeDetailsMap);
+      storeSearchResults(querySeason, curAnimes.map(({ links, ...pureAnime }) => pureAnime));
     }
 
     // 搜索·结果合并与跨季扩展 阶段开始
@@ -1030,7 +1218,7 @@ async function searchAnimeBody(url, preferAnimeId = null, preferSource = null, d
               const seasonAnimes = [];
               await executeSourceHandlers({ [source]: resultData[source] }, queryTitle, seasonAnimes, requestAnimeDetailsMap, s, preferAnimeId, preferSource);
               if (seasonAnimes.length > 0) {
-                setSearchCache(`${queryTitle}_S${s}`, seasonAnimes.map(({ links, ...pureAnime }) => pureAnime), requestAnimeDetailsMap);
+                storeSearchResults(s, seasonAnimes.map(({ links, ...pureAnime }) => pureAnime));
               }
               sourceResults.push(seasonAnimes);
             }
@@ -1161,8 +1349,8 @@ async function searchAnimeBody(url, preferAnimeId = null, preferSource = null, d
 
     // 缓存搜索结果
     if (responseAnimes.length > 0) {
-      const cacheKey = querySeason !== null ? `${queryTitle}_S${querySeason}` : queryTitle;
-      setSearchCache(cacheKey, responseAnimes, requestAnimeDetailsMap);
+      if (forceRefresh && !matchCacheFallback?.deferCacheWrite) removeRelatedSearchCaches(queryTitle, { matchOnly: true });
+      storeSearchResults(querySeason, responseAnimes);
     }
 
     traceStep('搜索·持久化与响应', persistStartedAt, {
@@ -1182,14 +1370,139 @@ async function searchAnimeBody(url, preferAnimeId = null, preferSource = null, d
       errorCode: 0,
       success: true,
       errorMessage: responseAnimes.length === 0 ? getAddAnimeError(requestAnimeDetailsMap) : "",
-      animes: responseAnimes,
+      animes: ordered(responseAnimes),
       tmdbSeasonBoundaries,
     });
 
 }
 
+function alignEpisodeGroupOrder(groups, entries) {
+  const previousBySource = new Map();
+  const successors = new Map();
+  const predecessorCount = new Map();
+  const groupAt = new Array(entries.length);
+  for (const group of groups) {
+    for (const index of group.indices) groupAt[index] = group;
+  }
+  let needsAlignment = false;
+  entries.forEach(({ source }, index) => {
+    const group = groupAt[index];
+    const previous = previousBySource.get(source);
+    previousBySource.set(source, group);
+    if (!previous || previous === group) return;
+    if (previous.indices[0] > group.indices[0]) needsAlignment = true;
+    if (!successors.has(previous)) successors.set(previous, new Set());
+    if (successors.get(previous).has(group)) return;
+    successors.get(previous).add(group);
+    predecessorCount.set(group, (predecessorCount.get(group) || 0) + 1);
+  });
+  if (!needsAlignment) return groups;
+  const ordered = groups.filter(group => !predecessorCount.has(group));
+  for (const group of ordered) {
+    for (const next of successors.get(group) || []) {
+      const remaining = predecessorCount.get(next) - 1;
+      predecessorCount.set(next, remaining);
+      if (!remaining) ordered.push(next);
+    }
+  }
+  return ordered.length === groups.length ? ordered : groups;
+}
+
+function alignRepeatedEpisodeNames(entries) {
+  const sources = new Map();
+  for (const entry of entries) {
+    if (!sources.has(entry.source)) sources.set(entry.source, { entries: [], counts: new Map() });
+    const source = sources.get(entry.source);
+    source.entries.push(entry);
+    const count = (source.counts.get(entry.key) || 0) + 1;
+    source.counts.set(entry.key, count);
+    if (entry.named) entry.occurrence = count;
+  }
+
+  const references = new Map();
+  for (const source of sources.values()) {
+    for (const { key, occurrence } of source.entries) {
+      if (occurrence !== 2) continue;
+      const count = source.counts.get(key);
+      const previous = references.get(key);
+      const previousCount = previous?.counts.get(key) || 0;
+      if (count > previousCount || (count === previousCount && source.entries.length > previous.entries.length)) references.set(key, source);
+    }
+  }
+  if (!references.size) return;
+  for (const source of sources.values()) {
+    const targets = new Set();
+    for (const [key, count] of source.counts) {
+      const reference = references.get(key);
+      if (reference && count < reference.counts.get(key)) targets.add(reference);
+    }
+    for (const reference of targets) {
+      const aligned = new Map();
+      let cursor = 0;
+      const compatible = source.entries.every(entry => {
+        if (source.counts.get(entry.key) > (reference.counts.get(entry.key) || 0)) return true;
+        while (cursor < reference.entries.length && reference.entries[cursor].key !== entry.key) cursor++;
+        if (cursor === reference.entries.length) return false;
+        const candidate = reference.entries[cursor++];
+        if (references.get(entry.key) === reference) aligned.set(entry, candidate.occurrence);
+        return true;
+      });
+      if (compatible) {
+        for (const [entry, occurrence] of aligned) entry.occurrence = occurrence;
+      }
+    }
+  }
+}
+
+function groupEpisodeAlternatives(episodes, movie = false, numberFor = null) {
+  const entries = episodes.map((episode, index) => {
+    const taggedTitle = episode.episodeTitle ?? episode.title ?? '';
+    const title = stripEpisodePlatform(taggedTitle);
+    const number = numberFor?.(episode, index) ?? extractEpisodeNumberFromTitle(title, true);
+    const issue = number === null ? null : /第\s*\d+\s*期/.exec(title);
+    const suffix = issue && title.slice(issue.index + issue[0].length).trim();
+    const part = suffix && (/^[（(]?\s*([上中下])(?:半[期场場]|[篇集部])?(?=$|[\s）):：、，,\-])/.exec(suffix) || /[（(]\s*([上中下])\s*[）)]$/.exec(suffix))?.[1];
+    const named = number === null && !movie && Boolean(title);
+    const key = part ? `issue:${number}:${part}` : number ?? (movie ? 'movie' : named ? `title:${title}` : `untitled:${index}`);
+    return { key, number, issue, part, named, source: extractEpisodeTitle(taggedTitle) };
+  });
+  if (entries.some(entry => entry.named)) alignRepeatedEpisodeNames(entries);
+  const groups = new Map();
+  entries.forEach(({ key, number, issue, part, named, occurrence }, index) => {
+    if (named) key = `${occurrence}:${key}`;
+    if (!groups.has(key)) groups.set(key, { number, explicit: number !== null, issue: Boolean(issue), part, indices: [] });
+    groups.get(key).indices.push(index);
+  });
+
+  let ordered = [...groups.values()];
+  if (!movie && ordered.some(group => group.number === null)) ordered = alignEpisodeGroupOrder(ordered, entries);
+  if (ordered.some(group => group.part)) {
+    const issues = ordered.filter(group => group.issue).sort((left, right) =>
+      left.number - right.number || ' 上中下'.indexOf(left.part || ' ') - ' 上中下'.indexOf(right.part || ' '));
+    let nextIssue = 0;
+    ordered = ordered.map(group => group.issue ? issues[nextIssue++] : group);
+    for (const group of issues) group.explicit = false;
+  }
+  const used = new Set(ordered.filter(group => group.explicit).map(group => group.number));
+  let next = 1;
+  ordered.forEach((group, index) => {
+    if (group.explicit) return;
+    next = Math.max(next, index + 1);
+    while (used.has(next)) next++;
+    group.number = next++;
+  });
+  return ordered;
+}
+
 export function filterSameEpisodeTitle(filteredTmpEpisodes, options = {}) {
-    const { preferredPlatform = null } = options;
+    const { preferredPlatform = null, sourceFallback = null, ordinalOnly = false } = options;
+    if (ordinalOnly) {
+        return (options.groups ?? groupEpisodeAlternatives(filteredTmpEpisodes)).map(({ indices, number, explicit }) => {
+            const variants = indices.map(index => filteredTmpEpisodes[index]);
+            const [selected] = rankEpisodeLinks(variants, preferredPlatform, sourceFallback);
+            return { ...selected, episodeNumber: String(number), explicitNumber: explicit };
+        });
+    }
     const filteredEpisodes = filteredTmpEpisodes.filter((episode, index, episodes) => {
         // 查找当前 episode 标题是否在之前的 episodes 中出现过
         return !episodes.slice(0, index).some(prevEpisode => {
@@ -1199,8 +1512,9 @@ export function filterSameEpisodeTitle(filteredTmpEpisodes, options = {}) {
     // 对聚合采集源（如360）中来自不同平台的同名集号做二次去重
     // 默认保留首次出现的条目；指定平台时保留该平台得分更高的代表条目。
     const selectedByNumber = new Map();
+    const episodeNumber = episode => options.seasonNumbers?.get(episode.episodeId) ?? extractEpisodeNumberFromTitle(episode.episodeTitle);
     for (const episode of filteredEpisodes) {
-        const num = extractEpisodeNumberFromTitle(episode.episodeTitle);
+        const num = episodeNumber(episode);
         if (num === null) continue;
 
         const selected = selectedByNumber.get(num);
@@ -1210,8 +1524,8 @@ export function filterSameEpisodeTitle(filteredTmpEpisodes, options = {}) {
         }
 
         if (preferredPlatform) {
-            const selectedScore = getPlatformMatchScore(extractEpisodeTitle(selected.episodeTitle), preferredPlatform);
-            const candidateScore = getPlatformMatchScore(extractEpisodeTitle(episode.episodeTitle), preferredPlatform);
+            const selectedScore = getPlatformMatchScore(extractEpisodeTitle(selected.episodeTitle) || sourceFallback, preferredPlatform);
+            const candidateScore = getPlatformMatchScore(extractEpisodeTitle(episode.episodeTitle) || sourceFallback, preferredPlatform);
             if (candidateScore > selectedScore) {
                 selectedByNumber.set(num, episode);
             }
@@ -1219,7 +1533,7 @@ export function filterSameEpisodeTitle(filteredTmpEpisodes, options = {}) {
     }
 
     return filteredEpisodes.filter(ep => {
-        const num = extractEpisodeNumberFromTitle(ep.episodeTitle);
+        const num = episodeNumber(ep);
         if (num === null) return true;
         return selectedByNumber.get(num) === ep;
     });
@@ -1231,12 +1545,12 @@ export function filterSameEpisodeTitle(filteredTmpEpisodes, options = {}) {
  * @param {string} targetPlatform 目标配置字符串 (e.g., "bilibili1&dandan")
  * @returns {number} 得分：越高越好，0表示不匹配
  */
-function getPlatformMatchScore(candidatePlatform, targetPlatform) {
+function getPlatformMatchScore(candidatePlatform, targetPlatform, normalizePart = platformKey) {
   if (!candidatePlatform || !targetPlatform) return 0;
   
   // 预处理：按半角/全角 & 分割，转小写去空格并去重，避免合并标题重复标签抬高杂质长度导致评分失真
-  const cParts = [...new Set(candidatePlatform.split(/[&＆]/).map(s => s.trim().toLowerCase()).filter(s => s))];
-  const tParts = [...new Set(targetPlatform.split(/[&＆]/).map(s => s.trim().toLowerCase()).filter(s => s))];
+  const cParts = [...new Set(candidatePlatform.split(/[&＆]/).map(normalizePart).filter(Boolean))];
+  const tParts = [...new Set(targetPlatform.split(/[&＆]/).map(normalizePart).filter(Boolean))];
   
   let matchCount = 0;
 
@@ -1268,8 +1582,23 @@ function extractPlatformFromTitle(title) {
     return match ? match[1] : null;
 }
 
+function legacyPlatformKey(part) {
+  return part.trim().toLowerCase();
+}
+
+function animePlatform(anime) {
+  return extractPlatformFromTitle(anime.animeTitle) || anime.source;
+}
+
+export function scoreAnimePlatform(anime, platform, episodePlatform, byEpisode = true) {
+  if (!platform) return 0;
+  const identity = animePlatform(anime);
+  if (byEpisode) return getPlatformMatchScore(episodePlatform || identity, platform);
+  return getPlatformMatchScore([identity, episodePlatform].filter(Boolean).join('&'), platform, legacyPlatformKey);
+}
+
 // 根据集数匹配episode（优先使用集标题中的集数，其次使用episodeNumber，最后使用数组索引）
-function findEpisodeByNumber(filteredEpisodes, episode, targetEpisode, platform = null) {
+function findEpisodeByNumber(filteredEpisodes, episode, targetEpisode, platform = null, { sourceFallback = null, ordinalOnly = false, exactOnly = false } = {}) {
   if (!filteredEpisodes || filteredEpisodes.length === 0) {
     return null;
   }
@@ -1280,17 +1609,20 @@ function findEpisodeByNumber(filteredEpisodes, episode, targetEpisode, platform 
     platformEpisodes = filteredEpisodes.filter(ep => {
         const epTitlePlatform = extractEpisodeTitle(ep.episodeTitle);
         // 使用评分机制判断是否匹配，只要有分就保留
-        return getPlatformMatchScore(epTitlePlatform, platform) > 0;
+        return getPlatformMatchScore(epTitlePlatform || sourceFallback, platform) > 0;
     });
   }
   
   if (platformEpisodes.length === 0) {
     return null;
   }
+  if (ordinalOnly && episode === targetEpisode) {
+    return platformEpisodes.find(ep => (!exactOnly || ep.explicitNumber) && Number(ep.episodeNumber) === targetEpisode) || null;
+  }
   
   // 策略1：从集标题中提取集数进行匹配
   for (const ep of platformEpisodes) {
-    const extractedNumber = extractEpisodeNumberFromTitle(ep.episodeTitle);
+    const extractedNumber = extractEpisodeNumberFromTitle(ep.episodeTitle, ordinalOnly);
     if (episode === targetEpisode && extractedNumber === targetEpisode) {
       log("info", `[system] [match] Found episode by title number: ${ep.episodeTitle} (extracted: ${extractedNumber})`);
       return ep;
@@ -1299,7 +1631,7 @@ function findEpisodeByNumber(filteredEpisodes, episode, targetEpisode, platform 
 
   // 没有 offset 映射且标题含明确集号时，精确匹配失败就应视为目标集缺失。
   // 数组位置和生成的 episodeNumber 只能用于无集号标题或 offset 映射场景。
-  const hasExplicitEpisodeNumbers = platformEpisodes.some(ep => extractEpisodeNumberFromTitle(ep.episodeTitle) !== null);
+  const hasExplicitEpisodeNumbers = platformEpisodes.some(ep => extractEpisodeNumberFromTitle(ep.episodeTitle, ordinalOnly) !== null);
   const canUsePositionalFallback = episode !== targetEpisode || !hasExplicitEpisodeNumbers;
 
   if (canUsePositionalFallback) {
@@ -1307,7 +1639,7 @@ function findEpisodeByNumber(filteredEpisodes, episode, targetEpisode, platform 
     if (targetEpisode > 0 && platformEpisodes.length >= targetEpisode) {
       const fallbackEp = platformEpisodes[targetEpisode - 1];
       // 本地上传可能只有第 5、10 集，已标明集数的资源不能按列表位置补成第 1、2 集。
-      const numberedLocalEpisode = fallbackEp?.url?.startsWith('local:') && extractEpisodeNumberFromTitle(fallbackEp.episodeTitle) !== null;
+      const numberedLocalEpisode = fallbackEp?.url?.startsWith('local:') && extractEpisodeNumberFromTitle(fallbackEp.episodeTitle, ordinalOnly) !== null;
       if (fallbackEp && !numberedLocalEpisode) {
         log("info", `[system] [match] Using fallback array index for episode ${targetEpisode}: ${fallbackEp.episodeTitle}`);
         return fallbackEp;
@@ -1326,14 +1658,28 @@ function findEpisodeByNumber(filteredEpisodes, episode, targetEpisode, platform 
   return null;
 }
 
-async function matchAniAndEpByAi(season, episode, year, searchData, title, req, dynamicPlatformOrder, preferAnimeId, detailStore = null) {
+function rankEpisodeLinks(episodes, platform, sourceFallback) {
+  if (!platform || episodes.length < 2) return episodes;
+  return orderByScore(episodes, ep => getPlatformMatchScore(extractEpisodeTitle(ep.episodeTitle) || sourceFallback, platform));
+}
+
+function selectMovieEpisode(episodes, anime, platform, hasTitlePreference) {
+  if (!platform) return episodes[0];
+  if (hasTitlePreference) {
+    const best = rankEpisodeLinks(episodes, platform, animePlatform(anime))[0];
+    return best && scoreAnimePlatform(anime, platform, extractEpisodeTitle(best.episodeTitle)) > 0 ? best : null;
+  }
+  return episodes.find(ep => getPlatformMatchScore(extractEpisodeTitle(ep.episodeTitle), platform) > 0);
+}
+
+async function matchAniAndEpByAi(season, episode, year, searchData, title, req, dynamicPlatformOrder, preferAnimeId, detailStore, hasTitlePreference) {
   const aiBaseUrl = globals.aiBaseUrl;
   const aiModel = globals.aiModel;
   const aiApiKey = globals.aiApiKey;
   const aiMatchPrompt = globals.aiMatchPrompt;
   const preferredPlatform = dynamicPlatformOrder.find(platform => Boolean(platform)) || null;
 
-  if (!globals.aiValid || !aiMatchPrompt) {
+  if (!globals.aiValid || !aiMatchPrompt || !searchData.animes.length) {
     log("warn", "[system] [match] AI configuration is incomplete, falling back to normal matching");
     return { resEpisode: null, resAnime: null };
   }
@@ -1419,16 +1765,17 @@ async function matchAniAndEpByAi(season, episode, year, searchData, title, req, 
     if (season && episode) {
         // 剧集模式逻辑
         const filteredTmpEpisodes = filterEpisodesByTitle(bangumiData.bangumi.episodes);
-        const filteredEpisodes = filterSameEpisodeTitle(filteredTmpEpisodes, { preferredPlatform });
+        const options = { preferredPlatform, sourceFallback: hasTitlePreference ? animePlatform(selectedAnime) : null, ordinalOnly: hasTitlePreference, exactOnly: hasTitlePreference, groups: searchData.seasonGroups?.get(selectedAnime) };
+        const filteredEpisodes = filterSameEpisodeTitle(filteredTmpEpisodes, options);
         
         log("info", "[system] [match] 过滤后的集标题", filteredEpisodes.map(episode => episode.episodeTitle));
 
         // 匹配集数 (注意：findEpisodeByNumber 已增强支持模糊平台匹配)
-        filteredEpisode = findEpisodeByNumber(filteredEpisodes, episode, episode, preferredPlatform);
+        filteredEpisode = findEpisodeByNumber(filteredEpisodes, episode, episode, preferredPlatform, options);
     } else {
         // 电影模式逻辑
         if (bangumiData.bangumi.episodes.length > 0) {
-          filteredEpisode = bangumiData.bangumi.episodes[0];
+          filteredEpisode = selectMovieEpisode(bangumiData.bangumi.episodes, selectedAnime, hasTitlePreference ? preferredPlatform : null, hasTitlePreference);
         }
     }
 
@@ -1439,17 +1786,19 @@ async function matchAniAndEpByAi(season, episode, year, searchData, title, req, 
   }
 }
 
-export function getBangumiDataForMatch(anime, detailStore = null) {
-  const detailAnime =
-    resolveAnimeByIdFromDetailStore(anime?.bangumiId, detailStore, anime?.source) ||
-    resolveAnimeByIdFromDetailStore(anime?.animeId, detailStore, anime?.source);
+function resolveCandidateDetail(anime, detailStore, resolve = resolveAnimeByIdFromDetailStore) {
+  return resolve(anime?.bangumiId, detailStore, anime?.source) || resolve(anime?.animeId, detailStore, anime?.source);
+}
+
+export function getBangumiDataForMatch(anime, detailStore = null, preferredPlatform = null) {
+  const detailAnime = resolveCandidateDetail(anime, detailStore);
 
   if (!detailAnime) {
     log("warn", `[system] [match] Missing request detail snapshot for anime ${anime?.animeId ?? anime?.bangumiId}`);
     return null;
   }
 
-  return buildBangumiData(detailAnime, anime?.bangumiId || anime?.animeId || "");
+  return buildBangumiData(detailAnime, anime?.bangumiId || anime?.animeId || "", preferredPlatform);
 }
 
 function computeTargetEpisode(offsets, season, episode, filteredEpisodes, targetEpisode) {
@@ -1470,7 +1819,7 @@ function computeTargetEpisode(offsets, season, episode, filteredEpisodes, target
 }
 
 // 候选季号：取标题及别名中首个可识别的季号，均无法识别时按第 1 季处理
-function resolveCandidateSeason(anime) {
+export function resolveCandidateSeason(anime) {
   const titles = [anime.animeTitle];
   if (anime.aliases && Array.isArray(anime.aliases)) titles.push(...anime.aliases);
 
@@ -1482,24 +1831,133 @@ function resolveCandidateSeason(anime) {
   return 1;
 }
 
-/**
- * 跨季集数顺延映射逻辑
- * @param {Object} searchData 搜索结果数据
- * @param {string} title 搜索标题
- * @param {number|null} year 年份
- * @param {number} season 当前季数
- * @param {number} episode 目标集数
- * @param {string|null} platform 平台偏好
- * @param {Map|null} detailStore 详情缓存
- * @returns {Object} 匹配结果 { resEpisode, resAnime }
- */
-function findCrossSeasonEpisodeMap(searchData, title, year, season, episode, platform, detailStore) {
-  // 仅在当前季集三种匹配策略均未命中时才启动相对顺延溢出机制
-  if (!season || !episode) return { resEpisode: null, resAnime: null };
+function inferSeasonOffset(ranges) {
+  const relative = ranges.filter(range => range.seasonScoped || range.first === 1);
+  const relativeEnd = relative.reduce((last, range) => Math.max(last, range.last), 0);
+  const offsets = new Set();
+  for (const range of ranges) {
+    const count = range.numbers.size;
+    if (range.seasonScoped || range.first <= 1 || count < 2 || count < relativeEnd || range.unnumbered || range.last - range.first + 1 !== count) continue;
+    const mirror = relative.some(other => !other.unnumbered && other.last === count && other.numbers.size === count);
+    if (mirror || range.first > count) offsets.add(range.first - 1);
+  }
+  return offsets.size === 1 ? [...offsets][0] : null;
+}
 
-  log("info", `[system] [spillover] 当前季集匹配策略失败 (S${season}E${episode})，正在进行跨季集数映射匹配...`);
+function seasonScopedEpisodeNumber(title) {
+  const match = stripEpisodePlatform(title).match(/(?:(?<![a-z])s(?:eason)?\s*\d+|第\s*[\d零一二三四五六七八九十百两]+\s*季)[\s._-]*(?:ep?\s*(\d+)|第\s*(\d+)\s*[集话回])/i);
+  return match ? Number(match[1] ?? match[2]) : null;
+}
+
+function indexSeasonEpisodes(variants, knownOffset) {
+  const byNumber = new Map();
+  const groupsByAnime = new Map();
+  const ranges = [];
+  let length = 0;
+  const catalogs = variants.map(({ anime, episodes, contextOnly }) => {
+    const bySource = new Map();
+    const tracks = episodes.map(episode => {
+      const title = episode.episodeTitle ?? episode.title ?? '';
+      const source = extractEpisodeTitle(title) || animePlatform(anime);
+      const number = seasonScopedEpisodeNumber(title);
+      const seasonScoped = number !== null;
+      const key = `${seasonScoped}:${source}`;
+      if (!bySource.has(key)) {
+        const range = { first: Infinity, last: 0, numbers: new Set(), unnumbered: false, seasonScoped };
+        bySource.set(key, range);
+        ranges.push(range);
+      }
+      return { source, range: bySource.get(key), number };
+    });
+    const groups = groupEpisodeAlternatives(episodes, false, (_, index) => tracks[index].number);
+    for (const { explicit, number, indices } of groups) {
+      for (const index of indices) {
+        const { range } = tracks[index];
+        if (explicit) {
+          range.first = Math.min(range.first, number);
+          range.last = Math.max(range.last, number);
+          range.numbers.add(number);
+        } else range.unnumbered = true;
+      }
+    }
+    return { anime, episodes, groups, tracks, contextOnly };
+  });
+  const offset = knownOffset === undefined ? inferSeasonOffset(ranges) : knownOffset;
+  for (const { anime, episodes, groups, tracks, contextOnly } of catalogs) {
+    const relativeGroups = new Map();
+    for (const { explicit, number, indices } of groups) {
+      for (const index of indices) {
+        const { source, range } = tracks[index];
+        const relativeNumber = explicit && !range.seasonScoped && offset !== null && range.first > offset ? number - offset : number;
+        length = Math.max(length, relativeNumber);
+        if (contextOnly) continue;
+        const key = `${relativeNumber}:${explicit}`;
+        if (!relativeGroups.has(key)) relativeGroups.set(key, { number: relativeNumber, explicit, indices: [] });
+        relativeGroups.get(key).indices.push(index);
+        if (!byNumber.has(relativeNumber)) byNumber.set(relativeNumber, []);
+        byNumber.get(relativeNumber).push({ anime, episode: episodes[index], source, explicit });
+      }
+    }
+    if (!contextOnly) groupsByAnime.set(anime, [...relativeGroups.values()]);
+  }
+  return { byNumber, groupsByAnime, length, offset };
+}
+
+function matchSpilloverVariants(candidates, platforms) {
+  for (const exactOnly of [true, false]) {
+    for (const platform of platforms) {
+      let best = null;
+      let bestScore = 0;
+      for (const { anime, episode, source, explicit } of candidates) {
+        if (exactOnly && !explicit) continue;
+        const score = platform ? getPlatformMatchScore(source, platform) : 1;
+        if (score > bestScore) {
+          best = { resAnime: anime, resEpisode: episode };
+          bestScore = score;
+        }
+      }
+      if (best) return best;
+    }
+  }
+  return null;
+}
+
+function buildSeasonIndexes(searchData, title, year, detailStore, matchesSeries) {
+  const variants = [...matchingSeasonVariants(searchData, title, year, detailStore)];
+  return indexSeriesSeasons(variants, searchData.tmdbSeasonBoundaries, matchesSeries, detailStore, year);
+}
+
+function indexSeriesSeasons(variants, boundaries, matchesSeries, detailStore, year) {
+  const siblings = [];
+  const lastUnbounded = variants.reduce((last, { season }) => season > last && !boundaries?.some(entry => entry.order === season) ? season : last, 1);
+  if (matchesSeries && lastUnbounded > 1) {
+    for (const anime of relatedAnimeDetails(variants.map(variant => variant.anime), detailStore)) {
+      if (!anime.links?.length || anime.source === 'local' || isMovieMatchCandidate(anime) || !matchesSeries(anime) || !matchYear(anime, year)) continue;
+      const season = resolveCandidateSeason(anime);
+      if (season > lastUnbounded) continue;
+      const episodes = filterEpisodesByTitle(anime.links);
+      if (episodes.length) siblings.push({ anime, episodes, season, contextOnly: true });
+    }
+  }
+  const variantsBySeason = new Map();
+  for (const variant of [...variants, ...siblings]) {
+    if (!variantsBySeason.has(variant.season)) variantsBySeason.set(variant.season, []);
+    variantsBySeason.get(variant.season).push(variant);
+  }
+  const offsets = new Map([[1, 0]]);
+  for (const boundary of boundaries || []) offsets.set(boundary.order, boundary.startEpisode - 1);
+  const indexes = new Map();
+  for (const season of [...variantsBySeason.keys()].sort((left, right) => left - right)) {
+    const candidates = variantsBySeason.get(season);
+    const index = indexSeasonEpisodes(candidates, offsets.get(season));
+    if (index.groupsByAnime.size) indexes.set(season, index);
+    if (index.offset !== null && !offsets.has(season + 1)) offsets.set(season + 1, index.offset + index.length);
+  }
+  return indexes;
+}
+
+function* matchingSeasonVariants(searchData, title, year, detailStore) {
   const normalizedTitle = normalizeTitleForMatch(title);
-  const seasonMap = new Map();
 
   for (const anime of searchData.animes) {
     // 本地列表仅代表已上传的集数，不能用它推算整季长度并跨季顺延。
@@ -1523,17 +1981,25 @@ function findCrossSeasonEpisodeMap(searchData, title, year, season, episode, pla
     const bangumiData = getBangumiDataForMatch(anime, detailStore);
     if (bangumiData?.success && bangumiData?.bangumi?.episodes) {
       const filteredTmpEpisodes = filterEpisodesByTitle(bangumiData.bangumi.episodes);
-      const filteredEpisodes = filterSameEpisodeTitle(filteredTmpEpisodes, { preferredPlatform: platform });
+      if (filteredTmpEpisodes.length) yield { season: sNum, anime, episodes: filteredTmpEpisodes };
+    }
+  }
+}
 
+function findCrossSeasonEpisodeMap(searchData, title, year, season, episode, platform, detailStore, preference = null) {
+  if (!season || !episode) return { resEpisode: null, resAnime: null };
+  log("info", `[system] [spillover] 当前季集匹配策略失败 (S${season}E${episode})，正在进行跨季集数映射匹配...`);
+  const seasonMap = new Map();
+  const platforms = preference?.platforms;
+  const seasonIndexes = platforms ? preference.seasonIndexes ?? buildSeasonIndexes(searchData, title, year, detailStore, preference.matchesSeries) : null;
+  if (!platforms) {
+    for (const { season: sNum, anime, episodes } of matchingSeasonVariants(searchData, title, year, detailStore)) {
+      const filteredEpisodes = filterSameEpisodeTitle(episodes, { preferredPlatform: platform });
       if (filteredEpisodes.length > 0) {
         const existing = seasonMap.get(sNum);
         // 同一季号存在多个候选时，保留集数更多的条目（如 TV 系列覆盖剧场版/特别篇）
         if (!existing || filteredEpisodes.length > existing.episodes.length) {
-          seasonMap.set(sNum, {
-            anime: anime,
-            episodes: filteredEpisodes,
-            actualPlatform: extractPlatformFromTitle(anime.animeTitle) || anime.source
-          });
+          seasonMap.set(sNum, { anime, episodes: filteredEpisodes, actualPlatform: animePlatform(anime) });
         }
       }
     }
@@ -1555,14 +2021,16 @@ function findCrossSeasonEpisodeMap(searchData, title, year, season, episode, pla
   let currentSeason = season;
   let bestRes = { anime: null, episode: null, score: 0 };
 
-  while (seasonMap.has(currentSeason) || seasonBoundaryCount.has(currentSeason)) {
+  while (seasonMap.has(currentSeason) || seasonIndexes?.has(currentSeason) || seasonBoundaryCount.has(currentSeason)) {
     const seasonData = seasonMap.get(currentSeason);
+    const seasonIndex = seasonIndexes?.get(currentSeason);
     // 该季标准集数: 优先取 TMDB 边界推导值, 末季或边界缺失时回退至实际过滤后集数
     const boundaryCount = seasonBoundaryCount.get(currentSeason);
 
     // 中间季未拉取详情(已被 TMDB 边界跳过)时, 仅按其标准集数扣减以推进到目标季, 不参与实际集标题匹配
-    if (!seasonData) {
+    if (!seasonData && !seasonIndex) {
       if (boundaryCount && boundaryCount > 0) {
+        if (platforms && currentTargetEpisode <= boundaryCount) break;
         currentTargetEpisode -= boundaryCount;
         currentSeason++;
         continue;
@@ -1570,9 +2038,23 @@ function findCrossSeasonEpisodeMap(searchData, title, year, season, episode, pla
       break;
     }
 
+    if (seasonIndex) {
+      const { byNumber, length } = seasonIndex;
+      const seasonLength = boundaryCount > 0 ? boundaryCount : length;
+      if (currentTargetEpisode <= seasonLength) {
+        if (currentSeason > season && byNumber.has(currentTargetEpisode)) {
+          const matched = matchSpilloverVariants(byNumber.get(currentTargetEpisode), platforms);
+          if (matched) return matched;
+        }
+        break;
+      }
+      currentTargetEpisode -= seasonLength;
+      currentSeason++;
+      continue;
+    }
+
     const allEps = seasonData.episodes;
     const seasonEpisodeTotal = (boundaryCount && boundaryCount > 0) ? boundaryCount : allEps.length;
-
 
     let absoluteMatch = null;
     for (const ep of allEps) {
@@ -1638,7 +2120,7 @@ function findCrossSeasonEpisodeMap(searchData, title, year, season, episode, pla
   return { resEpisode: bestRes.episode, resAnime: bestRes.anime };
 }
 
-export async function matchAniAndEp(season, episode, year, searchData, title, req, platform, preferAnimeId, offsets, detailStore = null) {
+export async function matchAniAndEp(season, episode, year, searchData, title, req, platform, preferAnimeId, offsets, detailStore = null, hasTitlePreference = false, exactOnly = false) {
   // 定义最佳匹配结果容器
   let bestRes = {
     anime: null,
@@ -1681,6 +2163,7 @@ export async function matchAniAndEp(season, episode, year, searchData, title, re
             if (normalizeTitleForMatch(candTitle).includes(candidateQueryTitle)) {
                 // 年份匹配依然以原始 anime 为准，且年份匹配优先于季匹配
                 if (!matchYear(anime, year)) {
+                    yearMismatch = true;
                     log("info", `[system] [match] Year mismatch: anime year ${extractYear(anime.animeTitle)} vs query year ${year}`);
                     continue;
                 }
@@ -1707,6 +2190,7 @@ export async function matchAniAndEp(season, episode, year, searchData, title, re
             if (normalizeTitleForMatch(cleanTitle) === candidateQueryTitle) {
                 // 年份匹配检查
                 if (!matchYear(anime, year)) {
+                    yearMismatch = true;
                     log("info", `[system] [match] Year mismatch: anime year ${extractYear(anime.animeTitle)} vs query year ${year}`);
                     continue;
                 }
@@ -1717,7 +2201,13 @@ export async function matchAniAndEp(season, episode, year, searchData, title, re
     }
 
     if (!isMatch) {
-      candidates.push({ title: anime.animeTitle, source: anime.source, stage: yearMismatch ? '年份不符' : '标题未命中' });
+      const titleDetail = yearMismatch
+        ? `标题匹配但年份不符：请求 ${year || '不限'}，候选 ${extractYear(anime.animeTitle) || '未知'}`
+        : `标题与 ${candidateTitles.length} 个候选名称均未命中`;
+      candidates.push({
+        title: anime.animeTitle, source: anime.source,
+        stage: yearMismatch ? '年份不符' : '标题未命中', detail: titleDetail,
+      });
       continue;
     }
 
@@ -1730,7 +2220,7 @@ export async function matchAniAndEp(season, episode, year, searchData, title, re
 
     // S01E01 不能仅凭“第 1 集”命中电影；只要搜索结果中存在多集候选，
     // 单集候选就不参与本轮季集匹配。这样不受平台顺序影响。
-    if (hasMultiEpisodeCandidate && isSingleEpisodeMatchCandidate(anime, bangumiData)) {
+    if (hasMultiEpisodeCandidate && isSingleEpisodeMatchCandidate(anime, bangumiData) && (!exactOnly || isMovieMatchCandidate(anime))) {
       log('info', `[system] [match] Skip single-episode candidate for S${season}E${episode}: ${anime.animeTitle}`);
       candidates.push({ title: anime.animeTitle, source: anime.source, stage: '单集候选跳过' });
       continue;
@@ -1749,7 +2239,8 @@ export async function matchAniAndEp(season, episode, year, searchData, title, re
     if (season && episode) {
         // 剧集模式逻辑
         const filteredTmpEpisodes = filterEpisodesByTitle(bangumiData.bangumi.episodes);
-        const filteredEpisodes = filterSameEpisodeTitle(filteredTmpEpisodes, { preferredPlatform: platform });
+        const options = { preferredPlatform: platform, sourceFallback: hasTitlePreference ? animePlatform(anime) : null, ordinalOnly: hasTitlePreference, exactOnly, groups: searchData.seasonGroups?.get(anime) };
+        const filteredEpisodes = filterSameEpisodeTitle(filteredTmpEpisodes, options);
         
         log("info", "[system] [match] 过滤后的集标题", filteredEpisodes.map(episode => episode.episodeTitle));
 
@@ -1759,43 +2250,27 @@ export async function matchAniAndEp(season, episode, year, searchData, title, re
         }
 
         // 匹配集数
-        matchedEpisode = findEpisodeByNumber(filteredEpisodes, episode, targetEpisode, platform);
+        matchedEpisode = findEpisodeByNumber(filteredEpisodes, episode, targetEpisode, platform, options);
 
-        // 当指定平台与候选动画源不匹配导致过滤后无匹配时，回退到不区分平台提取集数
-        if (!matchedEpisode && platform) {
-            const actualAnimePlatform = extractPlatformFromTitle(anime.animeTitle) || anime.source;
-            if (getPlatformMatchScore(actualAnimePlatform, platform) === 0) {
-                matchedEpisode = findEpisodeByNumber(filteredEpisodes, episode, targetEpisode, null);
-            }
+        if (!matchedEpisode && !hasTitlePreference && platform && !scoreAnimePlatform(anime, platform, null, false)) {
+            matchedEpisode = findEpisodeByNumber(filteredEpisodes, episode, targetEpisode, null, options);
         }
 
         // 如果当前是用户的优选偏好，但由于平台配置限制导致未命中目标平台，则放宽条件无视平台限制提取集数
         if (!matchedEpisode && isPreferredAnime) {
             log("info", `[system] [match] 优选剧集未命中目标平台 ${platform}，放宽条件提取集数`);
-            matchedEpisode = findEpisodeByNumber(filteredEpisodes, episode, targetEpisode, null);
+            matchedEpisode = findEpisodeByNumber(filteredEpisodes, episode, targetEpisode, null, options);
         }
     } else {
         // 电影模式逻辑
-        if (bangumiData.bangumi.episodes.length > 0) {
-            if (platform) {
-                // 在剧集列表中寻找匹配特定平台的资源
-                const targetEp = bangumiData.bangumi.episodes.find(ep => {
-                    const epTitlePlatform = extractEpisodeTitle(ep.episodeTitle);
-                    return getPlatformMatchScore(epTitlePlatform, platform) > 0;
-                });
-                
-                if (targetEp) {
-                    matchedEpisode = targetEp;
-                } else if (isPreferredAnime) {
-                    log("info", `[system] [match] 优选电影未命中目标平台 ${platform}，放宽条件提取资源`);
-                    matchedEpisode = bangumiData.bangumi.episodes[0];
-                } else {
-                    // 候选存在但资源挂在其他平台，当前偏好组不可用
-                    candidates.push({ title: anime.animeTitle, source: anime.source, stage: '资源平台不匹配偏好组', detail: platform });
-                }
-            } else {
-                matchedEpisode = bangumiData.bangumi.episodes[0];
-            }
+        const episodes = bangumiData.bangumi.episodes;
+        matchedEpisode = selectMovieEpisode(episodes, anime, platform, hasTitlePreference);
+        if (!matchedEpisode && isPreferredAnime && episodes.length) {
+            log("info", `[system] [match] 优选电影未命中目标平台 ${platform}，放宽条件提取资源`);
+            matchedEpisode = episodes[0];
+        } else if (!matchedEpisode && platform && episodes.length) {
+            // 候选存在但资源挂在其他平台，当前偏好组不可用
+            candidates.push({ title: anime.animeTitle, source: anime.source, stage: '资源平台不匹配偏好组', detail: platform });
         }
     }
 
@@ -1810,20 +2285,8 @@ export async function matchAniAndEp(season, episode, year, searchData, title, re
     // 3. 匹配结果处理与评分比较
     if (matchedEpisode) {
         // 计算当前匹配的得分
-        // 候选平台由番剧身份标签（标题 from 段或 source）与命中集所挂平台标签共同决定，使身份名（如 tencent）与优选平台名（如 qq）不一致但集上挂有该标签的源也能正确加分
-        const identityPlatform = extractPlatformFromTitle(anime.animeTitle) || anime.source;
-        const epPlatform = matchedEpisode ? extractEpisodeTitle(matchedEpisode.episodeTitle) : null;
-        const candidatePlatform = [...new Set([identityPlatform, epPlatform].filter(Boolean)
-            .flatMap(p => p.split(/[&＆]/).map(s => s.trim().toLowerCase())).filter(s => s))].join('&');
-        let currentScore = 0;
-
-        if (platform) {
-            // 如果指定了平台偏好，计算匹配得分
-            currentScore = getPlatformMatchScore(candidatePlatform, platform);
-        } else {
-            // 如果没有指定平台偏好，默认为 1
-            currentScore = 1;
-        }
+        const platformScore = platform ? scoreAnimePlatform(anime, platform, extractEpisodeTitle(matchedEpisode.episodeTitle), hasTitlePreference) : 1;
+        let currentScore = platformScore;
 
         // 赋予手动指定偏好最高分数权重，确保其在多源匹配中具有绝对优先级
         if (isPreferredAnime) {
@@ -1838,7 +2301,7 @@ export async function matchAniAndEp(season, episode, year, searchData, title, re
             currentScore += 100;
         }
         const detail = [
-          platform ? `平台 ${platform} 计分` : '无平台偏好 +1',
+          platform ? `平台 ${platform} 计分 ${platformScore}` : '无平台偏好 +1',
           isPreferredAnime ? '手动优选 +9999' : null,
           isSingleEpisodeCandidate ? '单集兜底 -100' : (season && episode ? '多集 +100' : null),
           `合计 ${currentScore}`,
@@ -1872,19 +2335,24 @@ export async function matchAniAndEp(season, episode, year, searchData, title, re
   }
 
   //  跨季集数顺延映射匹配逻辑
-  if (!bestRes.episode && season && episode) {
+  if (!hasTitlePreference && !bestRes.episode && season && episode) {
     const spilloverRes = findCrossSeasonEpisodeMap(searchData, title, year, season, episode, platform, detailStore);
     if (spilloverRes.resEpisode) {
-      // 候选平台由番剧身份标签与命中集所挂平台标签共同决定，与 matchAniAndEp 评分口径保持一致
-      const spillIdentity = extractPlatformFromTitle(spilloverRes.resAnime.animeTitle) || spilloverRes.resAnime.source;
-      const spillEpPlatform = spilloverRes.resEpisode ? extractEpisodeTitle(spilloverRes.resEpisode.episodeTitle) : null;
-      const spillCandidate = [...new Set([spillIdentity, spillEpPlatform].filter(Boolean)
-          .flatMap(p => p.split(/[&＆]/).map(s => s.trim().toLowerCase())).filter(s => s))].join('&');
+      const spilloverScore = platform ? scoreAnimePlatform(spilloverRes.resAnime, platform, extractEpisodeTitle(spilloverRes.resEpisode.episodeTitle), hasTitlePreference) : 1;
       bestRes = {
         episode: spilloverRes.resEpisode,
         anime: spilloverRes.resAnime,
-        score: platform ? getPlatformMatchScore(spillCandidate, platform) : 1
+        score: spilloverScore
       };
+      candidates.push({
+        title: spilloverRes.resAnime?.animeTitle || title,
+        animeId: spilloverRes.resAnime?.animeId,
+        source: spilloverRes.resAnime?.source,
+        episodeTitle: spilloverRes.resEpisode.episodeTitle,
+        score: spilloverScore,
+        stage: '跨季顺延命中',
+        detail: `第 ${season} 季第 ${episode} 集顺延到候选剧集`,
+      });
     }
   }
 
@@ -1896,7 +2364,7 @@ export async function matchAniAndEp(season, episode, year, searchData, title, re
   return { resEpisode: bestRes.episode, resAnime: bestRes.anime, candidates };
 }
 
-export async function fallbackMatchAniAndEp(searchData, req, season, episode, year, title, resEpisode, resAnime, offsets, detailStore = null) {
+export async function fallbackMatchAniAndEp(searchData, req, season, episode, year, title, resEpisode, resAnime, offsets, detailStore = null, preference = null) {
   // 兜底先尝试季号与目标季一致的候选，全部落空后再退回不限季的取值逻辑，避免直接取到其它季的同集号
   const sameSeasonAnimes = [];
   const restAnimes = [];
@@ -1925,7 +2393,8 @@ export async function fallbackMatchAniAndEp(searchData, req, season, episode, ye
       const filteredTmpEpisodes = filterEpisodesByTitle(bangumiData.bangumi.episodes);
 
       // 过滤集标题一致的 episode，且保留首次出现的集标题的 episode
-      const filteredEpisodes = filterSameEpisodeTitle(filteredTmpEpisodes);
+      const options = { ordinalOnly: Boolean(preference), groups: searchData.seasonGroups?.get(anime) };
+      const filteredEpisodes = filterSameEpisodeTitle(filteredTmpEpisodes, options);
 
       log("info", "[system] [LogVar-API] 过滤后的集标题", filteredEpisodes.map(episode => episode.episodeTitle));
 
@@ -1935,7 +2404,7 @@ export async function fallbackMatchAniAndEp(searchData, req, season, episode, ye
       }
 
       // 使用新的集数匹配策略
-      const matchedEpisode = findEpisodeByNumber(filteredEpisodes, episode, targetEpisode, null);
+      const matchedEpisode = findEpisodeByNumber(filteredEpisodes, episode, targetEpisode, null, options);
       if (matchedEpisode) {
         resEpisode = matchedEpisode;
         resAnime = anime;
@@ -1953,7 +2422,7 @@ export async function fallbackMatchAniAndEp(searchData, req, season, episode, ye
   // 跨季兜底溢出查找逻辑
   let isSpillover = false;
   if (!resEpisode && season && episode) {
-    const spilloverRes = findCrossSeasonEpisodeMap(searchData, title, year, season, episode, null, detailStore);
+    const spilloverRes = findCrossSeasonEpisodeMap(preference?.seriesData || searchData, title, year, season, episode, null, detailStore, preference);
     if (spilloverRes.resEpisode) {
       resEpisode = spilloverRes.resEpisode;
       resAnime = spilloverRes.resAnime;
@@ -2006,6 +2475,15 @@ function detectPlatformFromUrl(url) {
   if (url.includes('.mddcloud.com.cn')) return 'maiduidui';
   if (url.includes('.yfsp.tv')) return 'aiyifan';
   return 'unknown';
+}
+
+function cleanSeriesFileTitle(title, year) {
+  const withoutSeparator = title.replace(/\s+-\s*$/, '').trim();
+  const yearSuffix = withoutSeparator.match(/(?:\((19\d{2}|20\d{2})\)|（(19\d{2}|20\d{2})）)$/);
+  if (!yearSuffix || Number(yearSuffix[1] || yearSuffix[2]) !== year) return withoutSeparator || title;
+  const base = withoutSeparator.slice(0, yearSuffix.index).trim();
+  if (/[（(](?:19|20)\d{2}[)）]/.test(base)) return withoutSeparator || title;
+  return base || title;
 }
 
 export async function extractTitleSeasonEpisode(cleanFileName) {
@@ -2074,14 +2552,23 @@ export async function extractTitleSeasonEpisode(cleanFileName) {
     }
   }
 
+  let legacyRequestTitle;
+  if (match) {
+    const cleanedTitle = cleanSeriesFileTitle(title, year);
+    if (cleanedTitle !== title) {
+      legacyRequestTitle = title;
+      title = cleanedTitle;
+    }
+  }
+  const requestTitle = title;
   // 如果外语标题转换中文开关已开启，则尝试获取中文标题
   if (globals.titleToChinese) {
     // 如果title中包含.，则用空格替换
-    title = await getTMDBChineseTitle(title.replace('.', ' '), season, episode);
+    title = await getTMDBChineseTitle(legacyRequestTitle ? title : title.replace('.', ' '), season, episode);
   }
 
   log("info", "[system] [match] Parsed title, season, episode, year", {title, season, episode, year});
-  return {title, season, episode, year};
+  return {title, requestTitle, season, episode, year, ...(legacyRequestTitle && { legacyRequestTitle })};
 }
 
 export function buildSearchAnimeUrl(baseUrl, keyword, season, episode) {
@@ -2099,13 +2586,18 @@ export function buildSearchAnimeUrl(baseUrl, keyword, season, episode) {
   return searchUrl;
 }
 
-async function selectAnimeMatch({ season, episode, year, searchData, title, req, dynamicPlatformOrder, preferAnimeId, offsets, detailStore }) {
-  let resAnime = null;
-  let resEpisode = null;
-  let spilloverMatched = false;
-
+async function selectAnimeMatch({ season, episode, year, searchData, title, req, dynamicPlatformOrder, preferAnimeId, offsets, detailStore, preference }) {
+  const hasTitlePreference = Boolean(preference);
+  let directData = searchData;
+  let seasonIndexes;
+  if (preference && season && episode) {
+    const hasLaterSeason = season > 1 && searchData.animes.some(anime => resolveCandidateSeason(anime) > 1);
+    if (hasLaterSeason) seasonIndexes = buildSeasonIndexes(searchData, title, year, detailStore, preference.matchesSeries);
+    directData = { ...searchData, animes: searchData.animes.filter(anime => preference.matches(anime) && (!hasLaterSeason || resolveCandidateSeason(anime) === season)) };
+    directData.seasonGroups = seasonIndexes?.get(season)?.groupsByAnime;
+  }
   const aiMatchResult = await matchAniAndEpByAi(
-    season, episode, year, searchData, title, req, dynamicPlatformOrder, preferAnimeId, detailStore
+    season, episode, year, directData, title, req, dynamicPlatformOrder, preferAnimeId, detailStore, hasTitlePreference
   );
   if (aiMatchResult.resAnime && aiMatchResult.resEpisode) {
     // AI 直接给出结果，没有逐平台评分
@@ -2113,57 +2605,274 @@ async function selectAnimeMatch({ season, episode, year, searchData, title, req,
   }
 
   const platformAttempts = [];
-  for (const platform of dynamicPlatformOrder) {
-    const matched = await matchAniAndEp(
-      season, episode, year, searchData, title, req, platform, preferAnimeId, offsets, detailStore
-    );
-    platformAttempts.push({
-      platform: platform || '默认',
-      selected: Boolean(matched.resAnime),
-      candidates: matched.candidates || [],
-    });
-    resEpisode = matched.resEpisode;
-    resAnime = matched.resAnime;
-    if (resAnime) {
-      log("info", `[system] [match] Found match with platform: ${platform || 'default'}`);
-      break;
+  for (const exactOnly of (preference && season && episode ? [true, false] : [false])) {
+    for (const platform of dynamicPlatformOrder) {
+      const matched = await matchAniAndEp(
+        season, episode, year, directData, title, req, platform, preferAnimeId, offsets, detailStore, hasTitlePreference, exactOnly
+      );
+      platformAttempts.push({
+        platform: platform || '默认',
+        selected: Boolean(matched.resAnime),
+        candidates: matched.candidates || [],
+      });
+      if (matched.resAnime) {
+        log("info", `[system] [match] Found match with platform: ${platform || 'default'}`);
+        return { ...matched, spilloverMatched: false, platformAttempts };
+      }
     }
   }
 
-  if (!resAnime) {
-    const fallback = await fallbackMatchAniAndEp(
-      searchData, req, season, episode, year, title, resEpisode, resAnime, offsets, detailStore
-    );
-    resEpisode = fallback.resEpisode;
-    resAnime = fallback.resAnime;
-    spilloverMatched = fallback.isSpillover;
-  }
-
-  return { resAnime, resEpisode, spilloverMatched, platformAttempts };
+  const { resAnime, resEpisode, isSpillover } = await fallbackMatchAniAndEp(
+    directData, req, season, episode, year, title, null, null, offsets, detailStore,
+    preference && { seriesData: searchData, platforms: dynamicPlatformOrder, seasonIndexes, matchesSeries: preference.matchesSeries }
+  );
+  return { resAnime, resEpisode, spilloverMatched: isSpillover, platformAttempts };
 }
 
-function createMatchPlatformOrder(preferredPlatform, secondaryPreferredPlatform = null) {
-  const dynamicPlatformOrder = createDynamicPlatformOrder(preferredPlatform);
-  if (!secondaryPreferredPlatform || secondaryPreferredPlatform === preferredPlatform ||
-      !globals.allowedPlatforms.includes(secondaryPreferredPlatform)) {
-    return dynamicPlatformOrder;
-  }
-
-  const withoutSecondary = dynamicPlatformOrder.filter(platform => platform !== secondaryPreferredPlatform);
-  withoutSecondary.splice(preferredPlatform ? 1 : 0, 0, secondaryPreferredPlatform);
-  return withoutSecondary;
+function stripMatchReleaseYear(title, year) {
+  return String(title || '').trim().replace(/[\s._-]+$/, '')
+    .replace(new RegExp(`(?:[（(]\\s*${year}\\s*[)）]|[.\\s]${year})$`), '').trim();
 }
 
-async function executeMatchAttempt({ req, title, season, episode, year, preferredPlatform, secondaryPreferredPlatform, preferAnimeId, preferSource, offsets, mapping }) {
-  const dynamicPlatformOrder = createMatchPlatformOrder(preferredPlatform, secondaryPreferredPlatform);
+const COMPATIBILITY_SEASON_PATTERN = /第\s*([0-9零一二三四五六七八九十百千壹贰貳叁參肆伍陆陸柒捌玖拾佰仟]+)\s*[季期部]|(?<![a-z0-9])(?:s(?:eason)?|part)\s*(\d+)(?=$|[^a-z0-9]|e(?:p(?:isode)?)?\s*\d)|(?<![a-z0-9])(\d+)(?:st|nd|rd|th)\s*season(?![a-z0-9])|([\u2160-\u217B])/gi;
+const COMPATIBILITY_EPISODE_SEASON_PATTERN = new RegExp(COMPATIBILITY_SEASON_PATTERN.source.replace('[季期部]', '季'), 'gi');
+const COMPATIBILITY_EXCLUDED_SERIES_PATTERN = /(?<![A-Za-z])(?:movie|film|ova|oad|spin[- ]?off)(?![A-Za-z])|剧场版|劇場版|电影|電影|特别篇|特別篇|特别版|特別版|外传|外傳|番外/i;
+
+function compatibilitySeasonNumber(chinese, numeric, ordinal, roman) {
+  if (roman) {
+    const code = roman.codePointAt(0);
+    return code - (code >= 0x2170 ? 0x2170 : 0x2160) + 1;
+  }
+  return convertChineseNumber((chinese || numeric || ordinal).replace(/贰/g, '貳').replace(/叁/g, '參').replace(/陆/g, '陸'));
+}
+
+function extractCompatibilityEpisodeNumber(title) {
+  const clean = stripEpisodePlatform(title ?? '').replace(COMPATIBILITY_EPISODE_SEASON_PATTERN, ' ');
+  const explicit = clean.match(/(?<![a-z])(?:episode|ep|e)\s*([0-9]+)/i) || clean.match(/第\s*([0-9]+)\s*[集话回期]/);
+  return explicit ? Number(explicit[1]) : extractEpisodeNumberFromTitle(clean, true);
+}
+
+function matchesCompatibilityEpisodeSeason(title, season) {
+  const clean = stripEpisodePlatform(title ?? '');
+  for (const match of clean.matchAll(COMPATIBILITY_EPISODE_SEASON_PATTERN)) {
+    if (compatibilitySeasonNumber(...match.slice(1, 5)) !== season) return false;
+  }
+  return true;
+}
+
+function countCompatibilityEpisodes(episodes) {
+  const seenTitles = new Set();
+  const seenNumbers = new Set();
+  let count = 0;
+  for (const episode of episodes) {
+    const title = episode.episodeTitle ?? episode.title ?? '';
+    if (seenTitles.has(title)) continue;
+    seenTitles.add(title);
+    const number = extractEpisodeNumberFromTitle(title);
+    if (number === null) {
+      count++;
+      continue;
+    }
+    if (!seenNumbers.has(number)) {
+      seenNumbers.add(number);
+      count++;
+    }
+  }
+  return count;
+}
+
+function matchesYearCompatibilityTitle(anime, queryKey, season, year, allowImplicitFirst = false) {
+  const seasons = new Set();
+  let hasMatchingTitle = false;
+  const aliases = Array.isArray(anime.aliases) ? anime.aliases : [];
+  for (const name of [anime.animeTitle, ...aliases]) {
+    const raw = String(name || '');
+    const displayType = raw.match(/【([^】]*)】\s*from\s+[^【】]+$/i)?.[1];
+    if (displayType && COMPATIBILITY_EXCLUDED_SERIES_PATTERN.test(displayType)) return false;
+    const clean = stripMatchReleaseYear(raw.replace(/【[^】]*】\s*from\s+[^【】]+$/i, ''), year);
+    const key = normalizeTitleForMatch(clean).toLowerCase();
+    if (!key) continue;
+    let hasExplicitSeason = false;
+    const base = clean.replace(COMPATIBILITY_SEASON_PATTERN, (_marker, chinese, numeric, ordinal, roman) => {
+      hasExplicitSeason = true;
+      seasons.add(compatibilitySeasonNumber(chinese, numeric, ordinal, roman));
+      return '';
+    });
+    let baseKey = normalizeTitleForMatch(base).toLowerCase();
+    if (!hasExplicitSeason && key !== queryKey) {
+      const suffix = baseKey.match(/(?<!\d)(\d{1,2})$|([一二三四五六七八九十壹贰叁肆伍陆柒捌玖拾]+)$/);
+      if (suffix && baseKey.slice(0, suffix.index) === queryKey) {
+        const suffixSeason = convertChineseNumber(suffix[0]);
+        if (suffixSeason > 0) {
+          seasons.add(suffixSeason);
+          baseKey = queryKey;
+        }
+      }
+    }
+    if (baseKey !== queryKey && COMPATIBILITY_EXCLUDED_SERIES_PATTERN.test(base)) return false;
+    if (key === queryKey || baseKey === queryKey) hasMatchingTitle = true;
+  }
+  return hasMatchingTitle && ((seasons.size === 1 && seasons.has(season))
+    || (allowImplicitFirst && season === 1 && seasons.size === 0));
+}
+
+export function validateFavoriteRefresh(entry, results, details, requestedSeason = null, requestedEpisode = null) {
+  const identity = entry.fileIdentity;
+  if (!identity) return results;
+  const queryKey = normalizeTitleForMatch(identity.title).toLowerCase();
+  const knownVersions = new Map();
+  for (const anime of entry.results || []) {
+    const season = resolveCandidateSeason(anime);
+    const year = extractYear(anime.animeTitle);
+    if (!year || (identity.season != null && identity.season !== season)
+        || !matchesYearCompatibilityTitle(anime, queryKey, season, year, true)) continue;
+    if (!knownVersions.has(season)) knownVersions.set(season, new Set());
+    knownVersions.get(season).add(year);
+  }
+  const accepted = [];
+  for (const [season, previousYears] of knownVersions) {
+    const candidates = results.filter(anime => {
+      const year = extractYear(anime.animeTitle);
+      if (!year || isMovieMatchCandidate(anime)
+          || COMPATIBILITY_EXCLUDED_SERIES_PATTERN.test(`${anime.type || ''} ${anime.typeDescription || ''}`)
+          || !matchesYearCompatibilityTitle(anime, queryKey, season, year, true)) return false;
+      if (year !== identity.year && !(season > 1 && year > identity.year)) return false;
+      const data = getBangumiDataForMatch(anime, details);
+      const episodes = filterEpisodesByTitle(data?.bangumi?.episodes || []).filter(candidate =>
+        matchesCompatibilityEpisodeSeason(candidate.episodeTitle ?? candidate.title ?? '', season));
+      if (!episodes.length) return false;
+      if (season === requestedSeason && requestedEpisode > 0) {
+        return resolveCompatibilityTargetEpisodes(episodes, requestedEpisode).length > 0;
+      }
+      return year === identity.year || episodes.some(candidate => extractCompatibilityEpisodeNumber(candidate.episodeTitle) !== null);
+    });
+    const exactYear = candidates.filter(anime => extractYear(anime.animeTitle) === identity.year);
+    const qualified = exactYear.length ? exactYear : candidates;
+    const years = new Set(qualified.map(anime => extractYear(anime.animeTitle)));
+    if (years.size !== 1 || !previousYears.has([...years][0])) return [];
+    accepted.push(...qualified);
+  }
+  const allowed = new Set(accepted);
+  return results.filter(anime => allowed.has(anime));
+}
+
+function resolveCompatibilityTargetEpisodes(episodes, episode) {
+  const numberedEpisodes = [];
+  const numbers = [];
+  for (const candidateEpisode of episodes) {
+    const number = extractCompatibilityEpisodeNumber(candidateEpisode.episodeTitle ?? candidateEpisode.title ?? '');
+    if (number === null) continue;
+    numberedEpisodes.push(candidateEpisode);
+    numbers.push(number);
+  }
+  const groups = groupEpisodeAlternatives(numberedEpisodes, false, (_candidateEpisode, index) => numbers[index]);
+  return groups
+    .filter(group => group.number === episode && group.explicit)
+    .flatMap(group => group.indices.map(index => ({
+      episode: numberedEpisodes[index],
+      platform: extractEpisodeTitle(numberedEpisodes[index].episodeTitle ?? numberedEpisodes[index].title ?? '')
+    })));
+}
+
+function selectCompatibilityEpisode(targetVariants, platform, sourceFallback, isPreferred) {
+  if (!platform) return targetVariants[0]?.episode || null;
+  const ranked = targetVariants.map(variant => ({
+    ...variant,
+    score: getPlatformMatchScore(variant.platform || sourceFallback, platform)
+  })).sort((left, right) => right.score - left.score);
+  return ranked[0]?.score > 0 ? ranked[0].episode : (isPreferred ? targetVariants[0]?.episode || null : null);
+}
+
+function isSingleCompatibilityCandidate(anime, episodeCount) {
+  if (anime?.source === 'local') return false;
+  return Math.max(Number(anime?.episodeCount) || 0, episodeCount) <= 1;
+}
+
+function matchSeriesPremiereYear({ animes, title, season, episode, year, dynamicPlatformOrder, preferAnimeId, detailStore, preference }) {
+  markStepActive('匹配·首播年份兼容');
+  const startedAt = Date.now();
+  const queryKey = normalizeTitleForMatch(stripMatchReleaseYear(title, year)).toLowerCase();
+  const eligible = [];
+  const years = new Set();
+  let partialScan = false;
+  let candidateCount = 0;
+  for (const anime of animes) {
+    const candidateYear = extractYear(anime.animeTitle);
+    if (!queryKey || !candidateYear || candidateYear <= year || isMovieMatchCandidate(anime)) continue;
+    if (COMPATIBILITY_EXCLUDED_SERIES_PATTERN.test(`${anime.type || ''} ${anime.typeDescription || ''}`)) continue;
+    if (!matchesYearCompatibilityTitle(anime, queryKey, season, candidateYear)) continue;
+    const data = getBangumiDataForMatch(anime, detailStore);
+    if (!data?.success || !data.bangumi?.episodes) continue;
+    const episodes = filterEpisodesByTitle(data.bangumi.episodes).filter(candidateEpisode =>
+      matchesCompatibilityEpisodeSeason(candidateEpisode.episodeTitle ?? candidateEpisode.title ?? '', season));
+    const targetVariants = resolveCompatibilityTargetEpisodes(episodes, episode);
+    if (targetVariants.length === 0) continue;
+    candidateCount++;
+    years.add(candidateYear);
+    if (years.size > 1) {
+      partialScan = true;
+      break;
+    }
+    eligible.push({
+      anime,
+      targetVariants,
+      singleEpisode: isSingleCompatibilityCandidate(anime, countCompatibilityEpisodes(episodes))
+    });
+  }
+
+  const candidateYears = [...years];
+  const platformAttempts = [];
+  let best = null;
+  if (candidateYears.length === 1) {
+    for (const platform of [...new Set([...dynamicPlatformOrder, null])]) {
+      const candidates = [];
+      let bestScore = -Infinity;
+      for (const { anime, targetVariants, singleEpisode } of eligible) {
+        const isPreferred = globals.rememberLastSelect && preferAnimeId != null &&
+          (String(anime.bangumiId) === String(preferAnimeId) || String(anime.animeId) === String(preferAnimeId));
+        const sourceFallback = preference ? animePlatform(anime) : null;
+        const matchedEpisode = selectCompatibilityEpisode(targetVariants, platform, sourceFallback, isPreferred);
+        if (!matchedEpisode) continue;
+        const score = (platform ? scoreAnimePlatform(anime, platform, extractEpisodeTitle(matchedEpisode.episodeTitle), Boolean(preference)) : 1)
+          + (isPreferred ? 9999 : 0) + (singleEpisode ? -100 : 100);
+        candidates.push({
+          title: anime.animeTitle, animeId: anime.animeId, source: anime.source,
+          episodeTitle: matchedEpisode.episodeTitle, score, stage: '参与评分',
+          detail: `首播年份兼容：${year} → ${candidateYears[0]}，严格匹配 S${season}E${episode}${isPreferred ? '，手动优选 +9999' : ''}`
+        });
+        if (score > bestScore) {
+          best = { resAnime: anime, resEpisode: matchedEpisode };
+          bestScore = score;
+        }
+      }
+      platformAttempts.push({ platform: platform || '默认', selected: Boolean(best), candidates });
+      if (best) break;
+    }
+  }
+
+  const reason = best ? '首播年份兼容命中' : candidateYears.length > 1 ? '首播年份兼容存在多个年份版本，停止扫描并保留未匹配' : '首播年份兼容无合格候选';
+  log('info', `[system] [match] ${reason}`, { title, season, episode, year, candidateYears, animeId: best?.resAnime.animeId });
+  traceStep('匹配·首播年份兼容', startedAt, {
+    status: best ? 'hit' : 'empty', reason,
+    inputs: { title, season, episode, year },
+    outputs: { candidateCount, candidateYears, partialScan, matched: Boolean(best), animeId: best?.resAnime.animeId }
+  });
+  markStepActive('匹配·搜索与候选评分');
+  return { resAnime: null, resEpisode: null, ...best, spilloverMatched: false, platformAttempts };
+}
+
+async function executeMatchAttempt({ req, title, preference, season, episode, year, preferredPlatform, preferAnimeId, preferSource, offsets, mapping, legacyCacheTitles, matchCacheYear }) {
+  const dynamicPlatformOrder = createDynamicPlatformOrder(mapping?.targetPlatform, preferredPlatform, preference?.platform);
   const targetPlatform = dynamicPlatformOrder.length > 0 ? dynamicPlatformOrder[0] : null;
   const detailStore = new Map();
   const searchUrl = buildSearchAnimeUrl(req.url, title, season, episode);
-  const searchRes = await searchAnime(searchUrl, preferAnimeId, preferSource, detailStore, targetPlatform);
+  const matchCacheFallback = !mapping && (legacyCacheTitles?.length || matchCacheYear)
+    ? { titles: legacyCacheTitles || [], year: matchCacheYear, offsets, allowAi: true, hasOffset: offsets?.[String(season)] !== undefined } : null;
+  const searchRes = await searchAnime(searchUrl, preferAnimeId, preferSource, detailStore, targetPlatform, false, preference, matchCacheFallback);
   const searchData = await searchRes.json();
   log("info", `[system] [match] searchData: ${searchData.animes}`);
   log("info", `[system] [match] Dynamic platformOrder: ${dynamicPlatformOrder}`);
-  log("info", `[system] [match] Preferred platform: ${preferredPlatform || 'none'}`);
+  log("info", `[system] [match] Preferred platform: ${targetPlatform || 'none'}`);
 
   // 本次尝试写入缓存时若失败（如剧集 ID 越界），带回原因，供"未匹配"时向调用方说明
   const cacheWarning = getAddAnimeError(detailStore);
@@ -2172,8 +2881,9 @@ async function executeMatchAttempt({ req, title, season, episode, year, preferre
     return { resAnime: null, resEpisode: null, spilloverMatched: false, title, season, episode, cacheWarning, candidateCount: 0 };
   }
 
-  const targetCandidates = mapping ? filterMappingTargetCandidates(searchData.animes, mapping) : searchData.animes;
-  if (mapping && targetCandidates.length === 0) {
+  const candidates = preference ? searchData.animes.filter(season && episode ? preference.matchesSeries : preference.matches) : searchData.animes;
+  const targetCandidates = mapping ? filterMappingTargetCandidates(candidates, mapping) : candidates;
+  if (targetCandidates.length === 0) {
     return { resAnime: null, resEpisode: null, spilloverMatched: false, title, season, episode, cacheWarning, candidateCount: 0 };
   }
 
@@ -2191,11 +2901,13 @@ async function executeMatchAttempt({ req, title, season, episode, year, preferre
   }
   candidatePasses.push({ searchData: targetSearchData, year: mapping ? null : year, label: 'fallback' });
 
+  const failedPlatformAttempts = [];
   for (const pass of candidatePasses) {
     if (mapping && pass.label === 'fallback' && (mapping.targetYear || mapping.targetType)) {
       log('info', `[system] [auto-match-mapping] Relaxing target qualifiers for "${mapping.targetDisplayTitle}" while keeping the target title`);
     }
     const selected = await selectAnimeMatch({
+      preference,
       season,
       episode,
       year: pass.year,
@@ -2211,13 +2923,24 @@ async function executeMatchAttempt({ req, title, season, episode, year, preferre
       if (mapping && pass.label === 'qualified') {
         log('info', `[system] [auto-match-mapping] Matched preferred target qualifiers for "${mapping.targetDisplayTitle}"`);
       }
-      return { ...selected, title, season, episode, cacheWarning, candidateCount: targetCandidates.length };
+      return { ...selected, title, season, episode, cacheWarning, candidateCount: targetCandidates.length, legacyFavorite: matchCacheFallback?.favorite };
+    }
+    failedPlatformAttempts.push(...selected.platformAttempts);
+  }
+
+  if (!mapping && year && season > 1 && episode > 0 && offsets?.[String(season)] === undefined) {
+    const selected = matchSeriesPremiereYear({
+      animes: targetCandidates, title, season, episode, year, dynamicPlatformOrder, preferAnimeId, detailStore, preference
+    });
+    failedPlatformAttempts.push(...selected.platformAttempts);
+    if (selected.resAnime && selected.resEpisode) {
+      return { ...selected, title, season, episode, cacheWarning, candidateCount: targetCandidates.length, platformAttempts: failedPlatformAttempts, legacyFavorite: matchCacheFallback?.favorite };
     }
   }
 
   return {
     resAnime: null, resEpisode: null, spilloverMatched: false, title, season, episode, cacheWarning,
-    candidateCount: targetCandidates.length, platformAttempts: [],
+    candidateCount: targetCandidates.length, platformAttempts: failedPlatformAttempts,
   };
 }
 
@@ -2299,6 +3022,47 @@ function resolveLegacyMatchTitle(title) {
   return prepareQueryTitle(mapped || title);
 }
 
+function exactLegacyTitleMapping(title) {
+  if (!title) return null;
+  const local = globals.titleMappingTable?.get(title);
+  const mapped = local ?? globals.remoteTitleMappingTable?.get(title);
+  if (mapped != null) recordConfigEffect(local != null ? 'TITLE_MAPPING_TABLE' : 'TITLE_MAPPING_TABLE_URL', {
+    label: '清理前完整剧名精确映射', hit: true,
+    before: { title }, after: { title: mapped, origin: local != null ? 'local' : 'remote' }
+  });
+  return mapped ?? null;
+}
+
+export function resolveFileTitleMapping(parsed, { legacyOnly = false } = {}) {
+  if (parsed.legacyRequestTitle) {
+    const legacyTitle = parsed.title !== parsed.requestTitle ? parsed.title : parsed.legacyRequestTitle;
+    const mapped = globals.resolveTitleMapping(legacyTitle) ?? exactLegacyTitleMapping(parsed.legacyRequestTitle);
+    if (mapped != null) return mapped;
+  }
+  if (legacyOnly) return null;
+  return globals.resolveTitleMapping(parsed.title)
+    ?? (parsed.legacyRequestTitle && parsed.title !== parsed.requestTitle ? globals.resolveTitleMapping(parsed.requestTitle) : null);
+}
+
+function resolveCleanedMatchPreference(parsed, title, season) {
+  if (parsed.legacyRequestTitle) {
+    const platform = globals.titlePlatformMap?.get(platformTitleKey(parsed.legacyRequestTitle));
+    if (platform) {
+      const preference = resolveTitlePreference(parsed.legacyRequestTitle, title, season);
+      if (preference) return preference;
+    }
+  }
+  return resolveTitlePreference(parsed.requestTitle, title, season);
+}
+
+function resolveCleanedManualKey(titles, season) {
+  if (!globals.rememberLastSelect) return null;
+  return titles.find(title => {
+    const [animeId, source, offsets] = getPreferAnimeId(title, season);
+    return animeId != null || source != null || offsets?.[String(season)] !== undefined;
+  }) || null;
+}
+
 function findSeasonPreferenceTitle(titles, season) {
   if (!globals.rememberLastSelect) return null;
   for (const title of titles) {
@@ -2357,9 +3121,22 @@ export async function matchAnime(url, req, clientIp) {
     const originalEpisode = parsed.episode;
     const originalYear = parsed.year;
 
-    traceStep('匹配·文件名解析', matchParseStartedAt, { status: 'ok', inputs: { fileName }, outputs: { title: parsed.title, season: parsed.season, episode: parsed.episode, year: parsed.year } });
+    traceStep('匹配·文件名解析', matchParseStartedAt, { status: 'ok', inputs: { fileName }, outputs: {
+      title: parsed.title, season: parsed.season, episode: parsed.episode, year: parsed.year,
+      ...(parsed.legacyRequestTitle && { legacyRequestTitle: parsed.legacyRequestTitle, requestTitle: parsed.requestTitle })
+    } });
 
-    const preferenceTitles = [...new Set([originalTitle, parsed.title].filter(Boolean))];
+    const legacyParsedTitle = parsed.legacyRequestTitle
+      ? (parsed.title !== parsed.requestTitle ? parsed.title : parsed.legacyRequestTitle) : null;
+    const legacyPrimaryTitles = legacyParsedTitle
+      ? [...new Set([prepareQueryTitle(legacyParsedTitle), legacyParsedTitle].filter(Boolean))] : [];
+    const legacyRequestTitles = parsed.legacyRequestTitle
+      ? [...new Set([...legacyPrimaryTitles, prepareQueryTitle(parsed.legacyRequestTitle), parsed.legacyRequestTitle].filter(Boolean))] : [];
+    const preferenceTitles = [...new Set([
+      ...legacyRequestTitles,
+      originalTitle, parsed.title,
+      ...(parsed.legacyRequestTitle ? [parsed.requestTitle] : [])
+    ].filter(Boolean))];
     // 匹配·映射表加载 阶段开始
     markStepActive('匹配·映射表加载');
     const matchMappingStartedAt = Date.now();
@@ -2368,11 +3145,16 @@ export async function matchAnime(url, req, clientIp) {
     const effectiveRules = getEffectiveAutoMatchMappingRules();
     const localRuleCount = effectiveRules.filter(rule => rule.origin === 'local').length;
     const remoteRuleCount = effectiveRules.filter(rule => rule.origin === 'remote').length;
-    const configuredMapping = resolveAutoMatchMapping(effectiveRules, {
-      title: originalTitle,
-      season: originalSeason,
-      episode: originalEpisode
-    });
+    let configuredMapping = null;
+    let mappingRequestTitle = originalTitle;
+    const mappingTitles = [...new Set([...legacyRequestTitles, originalTitle, ...(parsed.legacyRequestTitle ? [parsed.requestTitle] : [])])];
+    for (const title of mappingTitles) {
+      configuredMapping = resolveAutoMatchMapping(effectiveRules, { title, season: originalSeason, episode: originalEpisode });
+      if (configuredMapping) {
+        mappingRequestTitle = title;
+        break;
+      }
+    }
     recordConfigEffect('AUTO_MATCH_MAPPING_TABLE', {
       label: '自动匹配映射规则命中',
       hit: Boolean(configuredMapping),
@@ -2398,7 +3180,12 @@ export async function matchAnime(url, req, clientIp) {
       },
       summary: remoteRuleCount > 0 ? `从远程加载 ${remoteRuleCount} 条规则` : '远程规则为空',
     });
-    const manualPreferenceTitle = findSeasonPreferenceTitle(preferenceTitles, originalSeason);
+    const exactLegacyMapping = resolveFileTitleMapping(parsed, { legacyOnly: true });
+    const legacyPreferenceKey = resolveCleanedManualKey(legacyRequestTitles, originalSeason);
+    const hasLegacyMapping = exactLegacyMapping != null || (configuredMapping && legacyRequestTitles.includes(mappingRequestTitle));
+    const manualTitles = legacyPreferenceKey ? [legacyPreferenceKey] : hasLegacyMapping ? legacyRequestTitles : preferenceTitles;
+    const manualPreferenceTitle = findSeasonPreferenceTitle(legacyPrimaryTitles, originalSeason)
+      || findSeasonPreferenceTitle(manualTitles, originalSeason);
     const mapping = manualPreferenceTitle ? null : configuredMapping;
     if (configuredMapping && manualPreferenceTitle) {
       log('info', `[system] [auto-match-mapping] Explicit manual preference for "${manualPreferenceTitle}" S${originalSeason} overrides rule "${configuredMapping.raw}"`);
@@ -2430,16 +3217,15 @@ export async function matchAnime(url, req, clientIp) {
 
     if (mapping) {
       const mappedTitle = prepareQueryTitle(mapping.targetTitle);
-      const mappedPlatform = mapping.targetPlatform || preferredPlatform;
       log('info', `[system] [auto-match-mapping] ${originalTitle} S${originalSeason}E${originalEpisode} -> ${mappedTitle} S${mapping.targetSeason}E${mapping.targetEpisode}${mapping.targetPlatform ? ` @${mapping.targetPlatform}` : ''}`);
       attempt = await executeMatchAttempt({
         req,
         title: mappedTitle,
+        preference: resolveCleanedMatchPreference(parsed, mappedTitle, mapping.targetSeason),
         season: mapping.targetSeason,
         episode: mapping.targetEpisode,
         year: mapping.targetYear,
-        preferredPlatform: mappedPlatform,
-        secondaryPreferredPlatform: mapping.targetPlatform ? preferredPlatform : null,
+        preferredPlatform,
         preferAnimeId: null,
         preferSource: null,
         offsets: null,
@@ -2452,8 +3238,15 @@ export async function matchAnime(url, req, clientIp) {
     }
 
     if (!mappingApplied) {
-      const title = manualPreferenceTitle || resolveLegacyMatchTitle(parsed.title);
-      const preferenceKey = manualPreferenceTitle || title;
+      const cleanedMapping = parsed.legacyRequestTitle && exactLegacyMapping == null
+        ? globals.resolveTitleMapping(parsed.title) ?? (parsed.title !== parsed.requestTitle ? globals.resolveTitleMapping(parsed.requestTitle) : null)
+        : null;
+      const title = parsed.legacyRequestTitle
+        ? (manualPreferenceTitle ? originalTitle : prepareQueryTitle(exactLegacyMapping ?? cleanedMapping ?? parsed.title))
+        : manualPreferenceTitle || resolveLegacyMatchTitle(parsed.title);
+      const hasTitleMapping = !manualPreferenceTitle && (exactLegacyMapping != null || cleanedMapping != null);
+      const preferenceKey = manualPreferenceTitle || (parsed.legacyRequestTitle && !hasTitleMapping
+        ? legacyPreferenceKey || resolveCleanedManualKey([...preferenceTitles, title], originalSeason) : null) || title;
       const [preferAnimeId, preferSource, offsets] = globals.rememberLastSelect
         ? getPreferAnimeId(preferenceKey, originalSeason)
         : [null, null, null];
@@ -2461,16 +3254,21 @@ export async function matchAnime(url, req, clientIp) {
       attempt = await executeMatchAttempt({
         req,
         title,
+        preference: resolveCleanedMatchPreference(parsed, title, originalSeason),
         season: originalSeason,
         episode: originalEpisode,
         year: originalYear,
         preferredPlatform,
-        secondaryPreferredPlatform: null,
         preferAnimeId,
         preferSource,
         offsets,
-        mapping: null
+        mapping: null,
+        legacyCacheTitles: parsed.legacyRequestTitle && !hasTitleMapping ? legacyRequestTitles : null,
+        matchCacheYear: originalSeason > 0 && originalEpisode > 0 ? originalYear : null
       });
+      if (parsed.legacyRequestTitle && preferenceKey !== title && globals.rememberLastSelect) {
+        attempt.preferenceKey = preferenceKey;
+      }
     }
 
     const { resAnime, resEpisode, spilloverMatched } = attempt;
@@ -2511,14 +3309,14 @@ export async function matchAnime(url, req, clientIp) {
     if (resEpisode) {
       if (clientIp && !spilloverMatched) {
         setLastSearch(clientIp, mappingApplied ? {
-          title: originalTitle,
+          title: mappingRequestTitle,
           season: originalSeason,
           episode: originalEpisode,
           episodeId: resEpisode.episodeId,
           autoMatchMappingApplied: true,
           mappingTargetTitle: mapping.targetTitle
         } : {
-          title: attempt.title,
+          title: attempt.preferenceKey || attempt.title,
           season: attempt.season,
           episode: attempt.episode,
           episodeId: resEpisode.episodeId
@@ -2545,10 +3343,11 @@ export async function matchAnime(url, req, clientIp) {
     }
 
     if (resData["matches"] && resData["matches"].length > 0) {
-      const favoriteTitle = mappingApplied ? originalTitle : attempt.title;
+      const favoriteTitle = mappingApplied ? mappingRequestTitle : attempt.title;
       const favoriteSeason = mappingApplied ? originalSeason : attempt.season;
       const favoriteKey = favoriteSeason !== null ? `${favoriteTitle}_S${favoriteSeason}` : favoriteTitle;
-      if (resolveFavoriteForSearchKeyword(favoriteKey)) {
+      const isFavorite = attempt.legacyFavorite ?? Boolean(resolveFavoriteForSearchKeyword(favoriteKey, originalYear));
+      if (isFavorite) {
         resData["matches"] = resData["matches"].map(m => ({ ...m, isFavorite: true }));
       }
     }
@@ -2612,7 +3411,8 @@ export async function searchEpisodes(url) {
   let searchUrl = buildSearchAnimeUrl(url, anime);
   const requestAnimeDetailsMap = new Map();
 
-  const searchRes = await searchAnime(searchUrl, null, null, requestAnimeDetailsMap);
+  const preference = resolveTitlePreference(anime, undefined, undefined, { episodeList: true });
+  const searchRes = await searchAnime(searchUrl, null, null, requestAnimeDetailsMap, null, false, preference);
   const searchData = await searchRes.json();
 
   if (!searchData.success || !searchData.animes || searchData.animes.length === 0) {
@@ -2627,24 +3427,19 @@ export async function searchEpisodes(url) {
     });
   }
 
-  let resultAnimes = [];
+  const results = new Map();
+  const catalogs = buildEpisodeCatalogs(searchData.animes, requestAnimeDetailsMap, preference, searchData.tmdbSeasonBoundaries, resolveAnimeById);
 
   // 分集·详情组装 阶段开始
   markStepActive('分集·详情组装');
   const episodesStartedAt = Date.now();
 
   // 遍历所有找到的动漫，获取它们的集数信息
-  for (const animeItem of searchData.animes) {
-    const detailAnime =
-      resolveAnimeById(animeItem.bangumiId, requestAnimeDetailsMap, animeItem.source) ||
-      resolveAnimeById(animeItem.animeId, requestAnimeDetailsMap, animeItem.source);
-
-    let bangumiData = null;
-    if (detailAnime) {
-      bangumiData = buildBangumiData(detailAnime, animeItem.bangumiId);
-    } else {
+  for (const { anime: animeItem, data, seasonNumbers } of catalogs) {
+    let bangumiData = data;
+    if (!bangumiData) {
       const bangumiUrl = new URL(`/bangumi/${animeItem.bangumiId}`, url.origin);
-      const bangumiRes = await getBangumi(bangumiUrl.pathname);
+      const bangumiRes = await getBangumi(bangumiUrl.pathname, requestAnimeDetailsMap, animeItem.source, preference);
       bangumiData = await bangumiRes.json();
     }
 
@@ -2664,20 +3459,25 @@ export async function searchEpisodes(url) {
             )
           );
         } else if (/^\d+$/.test(episode)) {
-          // 纯数字：集标题中的集号唯一命中时按集号匹配，否则按 episodeNumber 字段匹配
           const targetEpisode = parseInt(episode);
-          const episodesByTitleNumber = bangumiData.bangumi.episodes.filter(ep =>
-            extractEpisodeNumberFromTitle(ep.episodeTitle) === targetEpisode
-          );
-          filteredEpisodes = episodesByTitleNumber.length === 1
-            ? episodesByTitleNumber
-            : bangumiData.bangumi.episodes.filter(ep => parseInt(ep.episodeNumber) === targetEpisode);
+          if (seasonNumbers && seasonNumbers.size > 0) {
+            // 已按季内编号重排时，episodeNumber 才是播放器请求的集号
+            filteredEpisodes = bangumiData.bangumi.episodes.filter(ep => parseInt(ep.episodeNumber) === targetEpisode);
+          } else {
+            // 纯数字：集标题中的集号唯一命中时按集号匹配，否则按 episodeNumber 字段匹配
+            const episodesByTitleNumber = bangumiData.bangumi.episodes.filter(ep =>
+              extractEpisodeNumberFromTitle(ep.episodeTitle) === targetEpisode
+            );
+            filteredEpisodes = episodesByTitleNumber.length === 1
+              ? episodesByTitleNumber
+              : bangumiData.bangumi.episodes.filter(ep => parseInt(ep.episodeNumber) === targetEpisode);
+          }
         }
       }
 
       // 只有当过滤后还有集数时才添加到结果中
       if (filteredEpisodes.length > 0) {
-        resultAnimes.push(Episodes.fromJson({
+        results.set(animeItem, Episodes.fromJson({
           animeId: animeItem.animeId,
           animeTitle: animeItem.animeTitle,
           type: animeItem.type,
@@ -2692,6 +3492,8 @@ export async function searchEpisodes(url) {
     }
   }
 
+  const resultAnimes = orderSearchResults([...results.keys()], preference,
+    item => results.get(item).episodes.map(ep => extractEpisodeTitle(ep.episodeTitle))).map(item => results.get(item));
   // 命中的集标题让用户直接看到请求的集数对应到哪些平台的哪一集，最多展示 5 条
   const matchedEpisodeTitles = [];
   for (const item of resultAnimes) {
@@ -2713,7 +3515,6 @@ export async function searchEpisodes(url) {
       count: resultAnimes.length,
     },
   });
-
   log("info", `[system] [episodes] Found ${resultAnimes.length} animes with filtered episodes`);
 
   return jsonResponse({
@@ -2725,7 +3526,7 @@ export async function searchEpisodes(url) {
 }
 
 // Extracted function for GET /api/v2/bangumi/:animeId
-export async function getBangumi(path, detailStore = null, source = null) {
+export async function getBangumi(path, detailStore = null, source = null, preference) {
   const phase = createPhaseTimer();
   markStepActive('详情·剧集定位');
   const idParam = path.split("/").pop();
@@ -2750,7 +3551,18 @@ export async function getBangumi(path, detailStore = null, source = null) {
     );
   }
   markStepActive('详情·响应组装');
-  const bangumiData = buildBangumiData(anime, idParam);
+  if (preference === undefined && globals.titlePlatformMap?.size) {
+    for (const name of displayTitleNames(anime.animeTitle)) {
+      preference = resolveTitlePreference(name, null, undefined, { episodeList: true });
+      if (preference) break;
+    }
+  }
+  const platform = preference?.matches(anime) ? preference.platform : null;
+  let numbers;
+  if (platform && anime.source !== 'local' && !isMovieMatchCandidate(anime) && resolveCandidateSeason(anime) > 1) {
+    numbers = displaySeasonNumbers([anime], preference, null, detailStore).get(anime);
+  }
+  const bangumiData = buildBangumiData(anime, idParam, platform, numbers);
   phase('详情·响应组装', {
     status: bangumiData.success === false ? 'empty' : 'ok',
     reason: bangumiData.success === false ? bangumiData.errorMessage : undefined,
@@ -2760,7 +3572,55 @@ export async function getBangumi(path, detailStore = null, source = null) {
   return jsonResponse(bangumiData);
 }
 
-export function buildBangumiData(anime, idParam = "") {
+export function* buildEpisodeCatalogs(animes, detailStore, preference, boundaries, resolveDetail = resolveAnimeByIdFromDetailStore) {
+  const details = new Map(animes.map(anime => [anime, resolveCandidateDetail(anime, detailStore, resolveDetail)]));
+  const byAnime = preference && displaySeasonNumbers(details.values(), preference, boundaries, detailStore);
+  for (const [anime, detail] of details) {
+    const seasonNumbers = byAnime?.get(detail);
+    const platform = detail && preference?.matches(detail) ? preference.platform : null;
+    yield { anime, seasonNumbers, data: detail && buildBangumiData(detail, anime.bangumiId ?? anime.animeId, platform, seasonNumbers) };
+  }
+}
+
+function displaySeasonNumbers(details, preference, boundaries, detailStore) {
+  const variants = [];
+  const byAnime = new Map();
+  for (const anime of details) {
+    if (!anime?.links?.length || anime.source === 'local' || isMovieMatchCandidate(anime) || !preference.matchesSeries(anime)) continue;
+    variants.push({ anime, season: resolveCandidateSeason(anime) });
+  }
+  if (!variants.some(({ season }) => season > 1)) return byAnime;
+  for (const variant of variants) variant.episodes = filterEpisodesByTitle(variant.anime.links);
+  for (const [season, index] of indexSeriesSeasons(variants.filter(variant => variant.episodes.length), boundaries, preference.matchesSeries, detailStore)) {
+    if (season <= 1) continue;
+    for (const [number, alternatives] of index.byNumber) {
+      for (const { anime, episode, explicit } of alternatives) {
+        if (!explicit) continue;
+        if (!byAnime.has(anime)) byAnime.set(anime, new Map());
+        byAnime.get(anime).set(episode.id, number);
+      }
+    }
+  }
+  return byAnime;
+}
+
+function orderEpisodeAlternatives(episodes, platform, anime, numbers) {
+  if (!platform) return episodes;
+  const movie = isMovieMatchCandidate(anime);
+  const ordered = groupEpisodeAlternatives(episodes, movie, numbers && (episode => numbers.get(episode.episodeId)));
+  const realigned = ordered.some((group, index) => index > 0 && group.indices[0] < ordered[index - 1].indices[0]);
+  const result = [];
+  for (const { indices, number, explicit } of ordered) {
+    const variants = indices.map(index => episodes[index]);
+    const ranked = rankEpisodeLinks(variants, platform, animePlatform(anime));
+    ranked.forEach((episode, offset) => {
+      result[realigned ? result.length : indices[offset]] = movie && !explicit ? episode : { ...episode, episodeNumber: String(number) };
+    });
+  }
+  return result;
+}
+
+export function buildBangumiData(anime, idParam = "", preferredPlatform = null, seasonNumbers = null) {
   log("info", `[system] [bangumi] Fetched details for anime ID: ${idParam || anime.bangumiId}`);
   const localSeason = anime.source === 'local' ? (extractSeasonNumberFromAnimeTitle(anime.animeTitle).season ?? 1) : 1;
 
@@ -2835,7 +3695,7 @@ export function buildBangumiData(anime, idParam = "") {
           : anime.episodeCount,
       },
     ],
-    episodes: episodesList,
+    episodes: orderEpisodeAlternatives(episodesList, preferredPlatform, anime, seasonNumbers),
   });
 
   return {
