@@ -42,9 +42,15 @@ export const TRACE_RUNTIME_ACCESSORS = {
 let records = [];
 
 // 请求追踪序号，作为 trace 唯一标识，用于请求记录与接口详情关联
-// Cloudflare Workers 不允许在模块顶层调用 crypto.randomUUID() / Math.random()。
-// 因此延迟到首次请求创建 trace 时生成当前实例的随机前缀。
-let TRACE_BOOT_NONCE = null;
+// 随机前缀延迟到首次创建 trace 时生成：Cloudflare Workers 禁止在模块全局作用域生成随机值
+let traceNonce;
+function getTraceNonce() {
+  if (!traceNonce) {
+    traceNonce = globalThis.crypto?.randomUUID?.()
+      || `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+  }
+  return traceNonce;
+}
 let traceSeq = 0;
 const activeTraces = new Set();
 
@@ -217,6 +223,8 @@ function composeTitleDecision(bucket) {
     hit: removed.length > 0,
     // 按源判定次数是独立事实：同一结果可能被多个源分别判定，不等于结果数
     context: { 搜索词: bucket.query, 判定规则: bucket.mode, 按源判定: sourceBreakdown || '未标注来源' },
+    // 口径说明：判定与逐源保留数互不蕴含——季过滤在判定之后剔除候选，季边界收敛与
+    // 预筛判定不登记，因此命中数可少于也可多于逐源保留数
     summary: `共 ${kept.length + removed.length} 个标题判定：命中 ${kept.length} 个、未命中 ${removed.length} 个；`
       + '判定按标题逐条计数，同源多个标题可归为一条、部分源前置预筛不登记，故判定数与候选数可能不相等；'
       + '标题命中不代表进入最终结果——来源还会按分集可用性、季过滤、来源自有规则继续筛选',
@@ -345,13 +353,8 @@ export function markHandlerStart(startedAt) {
 
 // 建立一条请求追踪记录
 export function createTrace(method, path, clientIp) {
-  // 必须在请求处理阶段生成随机前缀，不能放在模块顶层。
-  if (TRACE_BOOT_NONCE === null) {
-    TRACE_BOOT_NONCE = globalThis.crypto?.randomUUID?.()
-      || `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
-  }
   const trace = {
-    id: `${TRACE_BOOT_NONCE}-${++traceSeq}`,
+    id: `${getTraceNonce()}-${++traceSeq}`,
     method,
     path,
     query: '',
@@ -675,7 +678,7 @@ export function replaceTraceRecords(list) {
       continue;
     }
     do {
-      trace.id = `${TRACE_BOOT_NONCE}-${++traceSeq}`;
+      trace.id = `${getTraceNonce()}-${++traceSeq}`;
     } while (usedIds.has(trace.id));
     usedIds.add(trace.id);
   }
