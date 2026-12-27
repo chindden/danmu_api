@@ -440,13 +440,13 @@ function confirmDeploySystem() {
                 const deployPlatform = config.envs.deployPlatform || 'node';
                 addLog(\`检测到部署平台: \${deployPlatform}\`, 'info');
 
-                if (deployPlatform.toLowerCase() === 'node') {
-                    // Node部署不需要重新部署
+                if (['node', 'loon'].includes(deployPlatform.toLowerCase())) {
+                    // Node / Loon 部署不需要重新部署（配置已即时生效）
                     setTimeout(() => {
                         hideLoading();
                         addLog('===== 部署完成 =====', 'success');
-                        addLog('Node部署模式，环境变量已生效', 'info');
-                        addLog('✅ Node部署模式 - 在Node部署模式下，环境变量修改后会自动生效，无需重新部署。系统已更新配置', 'success');
+                        addLog(deployPlatform + '部署模式，环境变量已生效', 'info');
+                        addLog('✅ ' + deployPlatform + '部署模式 - 环境变量修改后会自动生效，无需重新部署。系统已更新配置', 'success');
                     }, 150);
                 } else {  
                     // 调用真实的部署API
@@ -678,9 +678,10 @@ async function checkDeployPlatformConfig() {
         const config = await response.json();
         const deployPlatform = config.envs.deployPlatform || 'node';
         
-        // 如果是node部署平台，只需要检查ADMIN_TOKEN
-        if (deployPlatform.toLowerCase() === 'node') {
-            return { success: true, message: 'Node部署平台，仅需配置ADMIN_TOKEN' };
+        // node / loon 均为本地持久化（loon 落 $persistentStore 即时生效），
+        // 不走云部署平台 API，只需要检查ADMIN_TOKEN
+        if (['node', 'loon'].includes(deployPlatform.toLowerCase())) {
+            return { success: true, message: deployPlatform + '部署平台，仅需配置ADMIN_TOKEN' };
         }
         
         // 对于其他部署平台，收集所有缺失的环境变量
@@ -829,7 +830,7 @@ function renderValueInput(item) {
                 \${options.map(opt => \`
                     <div class="tag-option \${opt === value ? 'selected' : ''}"
                          data-value="\${escapeHtml(String(opt))}" onclick="selectTag(this)">
-                        \${opt}
+                        \${escapeHtml(String(opt))}
                     </div>
                 \`).join('')}
             </div>
@@ -894,7 +895,7 @@ function renderValueInput(item) {
                         return \`
                             <div class="available-tag"
                                  data-value="\${escapeHtml(String(opt))}" onclick="addSelectedTag(this)">
-                                \${opt}
+                                \${escapeHtml(String(opt))}
                             </div>
                         \`;
                     }).join('')}
@@ -1648,7 +1649,7 @@ function updateTagOptions() {
 
     container.innerHTML = options.map(opt => \`
         <div class="tag-option" data-value="\${escapeHtml(String(opt))}" onclick="selectTag(this)">
-            \${opt}
+            \${escapeHtml(String(opt))}
         </div>
     \`).join('');
 }
@@ -1778,7 +1779,7 @@ function updateMultiOptions() {
         return \`
             <div class="available-tag"
                  data-value="\${escapeHtml(String(opt))}" onclick="addSelectedTag(this)">
-                \${opt}
+                \${escapeHtml(String(opt))}
             </div>
         \`;
     }).join('');
@@ -1837,7 +1838,7 @@ function renderStagingArea() {
             tagEl.draggable = true;
             tagEl.dataset.value = tag;
             tagEl.dataset.index = index;
-            tagEl.innerHTML = \`\${tag}<span class="remove-btn" onclick="removeFromStaging(\${index})">×</span>\`;
+            tagEl.innerHTML = \`\${escapeHtml(String(tag))}<span class="remove-btn" onclick="removeFromStaging(\${index})">×</span>\`;
             container.insertBefore(tagEl, confirmBtn);
         });
         confirmBtn.disabled = false;
@@ -1863,7 +1864,7 @@ function confirmMergeGroup() {
     tag.className = 'selected-tag';
     tag.draggable = true;
     tag.dataset.value = groupValue;
-    tag.innerHTML = \`<span class="tag-text">\${groupValue}</span><button type="button" class="remove-btn" onclick="removeSelectedTag(this)">×</button>\`;
+    tag.innerHTML = \`<span class="tag-text">\${escapeHtml(groupValue)}</span><button type="button" class="remove-btn" onclick="removeSelectedTag(this)">×</button>\`;
     
     container.appendChild(tag);
     setupDragAndDrop();
@@ -3040,14 +3041,14 @@ async function autoCheckBilibiliCookieStatus() {
 
                 // 用户手动输入/扫码填入的 Cookie → 提示保存
                 if (!isMasked) {
-                    statusEl.innerHTML = \`<span class="bili-status-icon">\${uiIcon('check-circle')}</span><span class="bili-status-text">\${uname}\${leftText} · 请点击保存按钮（Vercel等平台需重新部署后生效）</span>\`;
+                    statusEl.innerHTML = \`<span class="bili-status-icon">\${uiIcon('check-circle')}</span><span class="bili-status-text">\${escapeHtml(uname)}\${escapeHtml(leftText)} · 请点击保存按钮（Vercel等平台需重新部署后生效）</span>\`;
                 } else {
                     // 脱敏显示时只展示当前已保存 Cookie 的状态
-                    statusEl.innerHTML = \`<span class="bili-status-icon">\${uiIcon('check-circle')}</span><span class="bili-status-text">\${uname}\${leftText}</span>\`;
+                    statusEl.innerHTML = \`<span class="bili-status-icon">\${uiIcon('check-circle')}</span><span class="bili-status-text">\${escapeHtml(uname)}\${escapeHtml(leftText)}</span>\`;
                 }
             } else {
                 const err = result.data.error || 'Cookie无效或已失效';
-                statusEl.innerHTML = \`<span class="bili-status-icon">\${uiIcon('x-circle')}</span><span class="bili-status-text">\${err}，请重新扫码登录并保存</span>\`;
+                statusEl.innerHTML = \`<span class="bili-status-icon">\${uiIcon('x-circle')}</span><span class="bili-status-text">\${escapeHtml(err)}，请重新扫码登录并保存</span>\`;
             }
         } else {
             statusEl.innerHTML = \`<span class="bili-status-icon">\${uiIcon('alert-triangle')}</span><span class="bili-status-text">检测失败</span>\`;
@@ -3062,7 +3063,7 @@ function showBilibiliCookieSaveHint(text) {
     if (!statusEl) return;
 
     const msg = text || '请点击保存按钮,Vercel等平台需重新部署后生效';
-    statusEl.innerHTML = \`<span class="bili-status-icon">\${uiIcon('save')}</span><span class="bili-status-text">\${msg}</span>\`;
+    statusEl.innerHTML = \`<span class="bili-status-icon">\${uiIcon('save')}</span><span class="bili-status-text">\${escapeHtml(msg)}</span>\`;
 }
 
 /* ========================================
@@ -3124,14 +3125,14 @@ async function verifyAiConnection() {
         const result = await response.json();
         
         if (result.ok) {
-            statusEl.innerHTML = \`<span class="ai-status-icon">\${uiIcon('check-circle')}</span><span class="ai-status-text">\${result.message || 'AI 服务连通性测试成功'}</span>\`;
+            statusEl.innerHTML = \`<span class="ai-status-icon">\${uiIcon('check-circle')}</span><span class="ai-status-text">\${escapeHtml(result.message || 'AI 服务连通性测试成功')}</span>\`;
             statusEl.style.color = 'var(--success-color, #28a745)';
         } else {
-            statusEl.innerHTML = \`<span class="ai-status-icon">\${uiIcon('x-circle')}</span><span class="ai-status-text">\${result.message || '连通性测试失败'}</span>\`;
+            statusEl.innerHTML = \`<span class="ai-status-icon">\${uiIcon('x-circle')}</span><span class="ai-status-text">\${escapeHtml(result.message || '连通性测试失败')}</span>\`;
             statusEl.style.color = 'var(--danger-color, #dc3545)';
         }
     } catch (error) {
-        statusEl.innerHTML = \`<span class="ai-status-icon">\${uiIcon('alert-triangle')}</span><span class="ai-status-text">测试请求失败: \${error.message}</span>\`;
+        statusEl.innerHTML = \`<span class="ai-status-icon">\${uiIcon('alert-triangle')}</span><span class="ai-status-text">测试请求失败: \${escapeHtml(error.message)}</span>\`;
         statusEl.style.color = 'var(--warning-color, #ffc107)';
     } finally {
         // 恢复按钮状态
@@ -3180,14 +3181,14 @@ async function verifyDandanplayConnection() {
         const result = await response.json();
 
         if (result.ok) {
-            statusEl.innerHTML = \`<span class="dandanplay-status-icon">\${uiIcon('check-circle')}</span><span class="dandanplay-status-text">\${result.message || '弹弹play账号连通性测试成功'}</span>\`;
+            statusEl.innerHTML = \`<span class="dandanplay-status-icon">\${uiIcon('check-circle')}</span><span class="dandanplay-status-text">\${escapeHtml(result.message || '弹弹play账号连通性测试成功')}</span>\`;
             statusEl.style.color = 'var(--success-color, #28a745)';
         } else {
-            statusEl.innerHTML = \`<span class="dandanplay-status-icon">\${uiIcon('x-circle')}</span><span class="dandanplay-status-text">\${result.message || '连通性测试失败'}</span>\`;
+            statusEl.innerHTML = \`<span class="dandanplay-status-icon">\${uiIcon('x-circle')}</span><span class="dandanplay-status-text">\${escapeHtml(result.message || '连通性测试失败')}</span>\`;
             statusEl.style.color = 'var(--danger-color, #dc3545)';
         }
     } catch (error) {
-        statusEl.innerHTML = \`<span class="dandanplay-status-icon">\${uiIcon('alert-triangle')}</span><span class="dandanplay-status-text">测试请求失败: \${error.message}</span>\`;
+        statusEl.innerHTML = \`<span class="dandanplay-status-icon">\${uiIcon('alert-triangle')}</span><span class="dandanplay-status-text">测试请求失败: \${escapeHtml(error.message)}</span>\`;
         statusEl.style.color = 'var(--warning-color, #ffc107)';
     } finally {
         // 恢复按钮状态
@@ -3254,7 +3255,7 @@ function renderRecentDataButton(className = 'btn btn-primary btn-sm') {
 function renderRecentDataPanel(hint) {
     return \`
         <div id="recent-data-panel" class="recent-data-panel">
-            \${hint ? \`<div class="form-help" style="margin: 0 0 8px 0;">\${hint}</div>\` : ''}
+            \${hint ? \`<div class="form-help" style="margin: 0 0 8px 0;">\${escapeHtml(hint)}</div>\` : ''}
             <div id="recent-data-list"></div>
         </div>
     \`;
@@ -3287,7 +3288,7 @@ async function fetchAndShowRecentData() {
             listContainer.innerHTML = '<div class="text-gray font-size-12" style="padding: 10px 0;">缓存中暂无番剧数据，请先通过客户端请求弹幕接口以生成缓存。</div>';
         }
     } catch (error) {
-        listContainer.innerHTML = \`<div class="text-red font-size-12">请求失败: \${error.message}</div>\`;
+        listContainer.innerHTML = \`<div class="text-red font-size-12">请求失败: \${escapeHtml(error.message)}</div>\`;
     }
 }
 
